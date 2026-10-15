@@ -20,6 +20,8 @@ local announce      = require("announce")
 local skill_history = require("skill_history")
 local history_store = require("history_store")
 local window        = require("window")
+local xp_daily      = require("xp_daily")
+local xp_store      = require("xp_store")
 
 local panel = mud.panel("vitals")
 
@@ -37,6 +39,7 @@ local state = {
   burden   = nil,         -- 0..100 | nil
   xp       = nil,         -- formatted string | nil
   xp_rate  = nil,         -- formatted string | nil   (trailing-window xp count)
+  xp_today = nil,         -- compact string | nil      (xp earned since local midnight)
   xp_chart = {            -- point-in-time xp/hour samples
     enabled = settings.get("show_xp_chart") ~= false,
     series  = {},         -- array of xp/hour numbers, oldest first, max 60
@@ -161,6 +164,18 @@ local announcer = announce.make{
 -- we don't announce on the initial reading.
 local last_xp = nil
 
+-- Daily xp accounting (/xp, the panel's "today" figure): GMCP char.vitals
+-- readings go into an hour-bucketed ledger that keeps earned and spent
+-- apart, flushed to SQLite once a minute by the XP tick below. Only GMCP
+-- feeds it — it's the same stream /xp backpopulate replays from the logs,
+-- so live and imported hours agree, and a stale reading from a lagging
+-- second source can't register as a drop and a re-earn. `xp_online` says
+-- whether the tick books that minute as time online: set by a reading,
+-- cleared on disconnect (the host has no is-connected query, and a reading
+-- is proof we're logged in).
+local xp_ledger = xp_daily.make_ledger()
+local xp_online = false
+
 local function announce_xp_gain(raw_xp)
   local n = to_num(raw_xp)
   if not n then return end
@@ -260,6 +275,8 @@ end
 -- Forward-declared so the `char.info` handler below can reference it
 -- before the persistence section defines it further down.
 local hydrate_xp_state
+-- Likewise for the settings handler and the daily-xp section below.
+local refresh_xp_today
 
 -- ---------------------------------------------------------------------
 -- Live settings updates. Five of our seven settings (show_xp_gains,
@@ -276,6 +293,9 @@ settings.on("change", function(key, new, _old)
     gp.set_regen(to_num(new) or 3)
   elseif key == "show_xp_chart" then
     state.xp_chart.enabled = new ~= false
+    push_state()
+  elseif key == "show_xp_today" then
+    refresh_xp_today()
     push_state()
   end
 end)
@@ -298,6 +318,11 @@ gmcp.on("char.vitals", function(_pkg, data)
   if xp then
     state.xp = format_thousands(xp)
     announce_xp_gain(xp)
+    local who = gmcp.get("char.info.name")
+    if type(who) == "string" and who ~= "" then
+      xp_ledger.observe(who, xp, now_seconds())
+      xp_online = true
+    end
   end
   push_state()
 end)
@@ -399,6 +424,7 @@ hydrate_xp_state = function(charname)
   end
 
   tracker.restore(saved.xp_deltas, saved.baseline_xp)
+  if refresh_xp_today then refresh_xp_today() end
 
   if type(saved.last_rate) == "string" and saved.last_rate ~= "" then
     state.xp_rate = saved.last_rate
@@ -417,6 +443,71 @@ local function save_xp_state()
     saved_at     = now_seconds(),
   })
 end
+
+-- ---------------------------------------------------------------------
+-- Daily xp storage (SQLite, Mallard >= 0.25). Without it /xp and the
+-- panel's "today" figure degrade to a one-line explanation; the hourly
+-- chart above doesn't depend on it.
+-- ---------------------------------------------------------------------
+
+local xp_store_ok = false
+if type(db) == "table" then
+  local ok, err = pcall(xp_store.migrate)
+  xp_store_ok = ok
+  if not ok then
+    mud.note("discworld-vitals: daily xp tracking unavailable — " .. tostring(err))
+  end
+end
+
+-- Compact xp for tight spots (the panel, table cells): 640k, 1.91M, 12.4M.
+local function format_xp_compact(n)
+  n = tonumber(n) or 0
+  local a = math.abs(n)
+  local function scaled(v, suffix)
+    local fmt = (v < 10) and "%.2f" or ((v < 100) and "%.1f" or "%.0f")
+    return string.format(fmt, v) .. suffix
+  end
+  -- Rounding can carry a value up a unit (999,999 → "1000k"); promote instead.
+  if a >= 999.5e6 then return scaled(n / 1e9, "B") end
+  if a >= 999.5e3 then return scaled(n / 1e6, "M") end
+  if a >= 1e4     then return scaled(n / 1e3, "k") end
+  return format_thousands(n)
+end
+
+-- Write the ledger's pending minutes to the store. A failed write is
+-- reported once per failure streak rather than every minute.
+local xp_flush_failing = false
+local function flush_xp_ledger()
+  local rows = xp_ledger.drain()
+  if not xp_store_ok or #rows == 0 then return end
+  local ok, err = pcall(db.transaction, function()
+    for _, r in ipairs(rows) do xp_store.add(r) end
+  end)
+  if not ok and not xp_flush_failing then
+    mud.note("discworld-vitals: couldn't record daily xp — " .. tostring(err))
+  end
+  xp_flush_failing = not ok
+end
+
+-- The panel's "today" figure: xp earned since local midnight.
+refresh_xp_today = function()
+  local who = gmcp.get("char.info.name")
+  local today = nil
+  if xp_store_ok and settings.get("show_xp_today") ~= false
+      and type(who) == "string" and who ~= "" then
+    local ok, n = pcall(xp_store.earned_since, who, xp_daily.bucket_start(now_seconds(), "day"))
+    if ok then today = format_xp_compact(n) end
+  end
+  state.xp_today = today
+end
+
+-- A disconnect ends the session: stop booking online minutes, and make the
+-- first reading after the reconnect a fresh baseline rather than a gain.
+world.on("disconnect", function()
+  xp_online = false
+  xp_ledger.break_session()
+  flush_xp_ledger()
+end)
 
 -- Single 10s tick drives both the chart series and the headline rate.
 -- `tracker.tick(last_xp)` records one bucket-delta (0 if no XP arrived since
@@ -439,6 +530,15 @@ mud.every(XP_BUCKET_SECONDS * 1000, function()
     state.xp_rate = format_thousands(r)
   end
   save_xp_state()
+  -- Book this minute as online, flush, and re-read today's total (which
+  -- also rolls the figure over at midnight).
+  local who = gmcp.get("char.info.name")
+  if xp_online and type(who) == "string" and who ~= "" then
+    local now = now_seconds()
+    xp_ledger.online(who, now - XP_BUCKET_SECONDS, now)
+  end
+  flush_xp_ledger()
+  refresh_xp_today()
   push_state()
 end)
 
@@ -2486,6 +2586,519 @@ events.on("net.mallard.discworld.skills.updated", function(d)
 end)
 
 -- ---------------------------------------------------------------------
+-- /xp — xp earned per day (or hour / week / month), from the hourly rows
+-- the live ledger writes and /xp backpopulate imports. One row per bucket,
+-- quiet ones included:
+--
+--   xp: last week · Quack
+--     day          earned    spent    online    xp/hr
+--     Thu 10-09     1.20M        -    6h 10m     195k
+--     ...
+--     total         5.46M    2.30M   31h 20m     174k
+--     6 of 7 days played · avg 910k a day played · best Tue 10-14 (1.91M)
+--
+-- Earned and spent are separate because Discworld's xp is UNSPENT xp: a
+-- day's net change would let one advance erase a day of hunting. xp/hr is
+-- earned per hour online. Pure bucketing lives in src/xp_daily.lua.
+-- ---------------------------------------------------------------------
+
+local XP_COL = {
+  earned = { fg = "light green" },
+  spent  = { fg = "yellow" },
+  rate   = { fg = "cyan" },
+}
+
+local function xp_unavailable()
+  mud.note(sp("xp: daily xp tracking needs Mallard 0.25 or newer "
+    .. "(SQLite plugin storage).", GP.err))
+end
+
+-- "6h 10m", "45m", "-" — minutes are the finest grain worth showing.
+local function format_online(s)
+  if type(s) ~= "number" or s < 60 then return nil end
+  local m = math.floor(s / 60 + 0.5)
+  if m < 60 then return m .. "m" end
+  return string.format("%dh %02dm", math.floor(m / 60), m % 60)
+end
+
+-- Row labels per grain. Hours carry the date only when the window spans
+-- more than one day.
+local function bucket_label(at, grain, multi_day)
+  if grain == "hour" then
+    return multi_day and os.date("%a %H:00", at) or os.date("%H:00", at)
+  elseif grain == "day" then
+    return os.date("%a %m-%d", at)
+  elseif grain == "week" then
+    return "wk " .. os.date("%m-%d", at)
+  end
+  return os.date("%b %Y", at)
+end
+
+-- Match a typed name against the characters with recorded xp, so
+-- "/xp vespa" reads an alt's history from any login.
+local function resolve_xp_char(word)
+  local ok, chars = pcall(xp_store.chars)
+  if not ok then return nil end
+  local lw = word:lower()
+  for _, c in ipairs(chars) do
+    if c:lower() == lw then return c end
+  end
+  return nil
+end
+
+-- Forward-declared: the empty-history hint links to the import below.
+local xp_backfill_start
+
+local function xp_help()
+  local p = pfx()
+  local function line(cmd, desc)
+    mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
+  end
+  mud.note(sp("xp — xp earned (and spent) per day, with time online and xp/hr:", GP.label))
+  line(p .. "xp",                    "last week, one row a day")
+  line(p .. "xp <window>",           "1d 3d 2w 6m 1y today yesterday all")
+  line(p .. "xp <character>",        "another character's history (any window)")
+  line(p .. "xp backpopulate",       "import past sessions from this world's logs")
+  line(p .. "xp-reset",              "clear the panel's xp/hr chart")
+end
+
+local function show_xp(charname, spec)
+  if not xp_store_ok then xp_unavailable() return end
+  flush_xp_ledger()   -- include the minute in progress
+  local now = now_seconds()
+  local win, err = window.parse(spec, now)
+  if not win then
+    mud.note(sp("xp: " .. err .. " — try 1d, 2w, 6m, today, yesterday or all.", GP.err))
+    return
+  end
+  -- Today and yesterday read best hour by hour; a day or two too. Anything
+  -- longer is a day per row, coarsened by the report if it won't fit.
+  local grain = (win.bucket == "hour") and "hour" or "day"
+
+  local ok, rows = pcall(xp_store.load, charname, win.from, win.to)
+  if not ok then
+    mud.note(sp("xp: " .. tostring(rows), GP.err))
+    return
+  end
+  local _, first = pcall(xp_store.first_hour, charname)
+  first = tonumber(first)
+  local muted = { fg = "light black" }
+  local link = { fg = "light cyan", bold = true, underline = true }
+
+  if not first then
+    mud.note(sp("xp: ", GP.label), sp("nothing recorded for "),
+      sp(title_case(charname), GP.char), sp(" yet. It's recorded as you play; "),
+      sp(pfx() .. "xp backpopulate", {
+        fg = "light cyan", bold = true, underline = true,
+        on_click = function() xp_backfill_start() end,
+      }),
+      sp(" imports earlier sessions from this world's logs."))
+    return
+  end
+
+  local r = xp_daily.report(rows, { from = win.from, to = win.to, grain = grain, now = now })
+  mud.note(sp("xp: ", GP.label), sp(win.label), sp(" · ", muted),
+    sp(title_case(charname), GP.char))
+
+  if r.totals.earned == 0 and r.totals.spent == 0 and r.totals.online == 0 then
+    mud.note(sp("  no xp recorded " .. win.phrase .. ". ", muted),
+      sp(pfx() .. "xp all", {
+        fg = "light cyan", bold = true, underline = true,
+        on_click = function() show_xp(charname, "all") end,
+      }), sp(" shows everything.", muted))
+    return
+  end
+
+  local multi_day = r.grain == "hour" and #r.buckets > 0
+    and xp_daily.bucket_start(r.buckets[1].at, "day")
+      ~= xp_daily.bucket_start(r.buckets[#r.buckets].at, "day")
+  local today_start = xp_daily.bucket_start(now, r.grain)
+
+  -- Build every cell first so the columns can be sized to their widest.
+  local function cells(label, earned, spent, online)
+    return {
+      label  = label,
+      earned = earned > 0 and format_xp_compact(earned) or "-",
+      spent  = spent > 0 and format_xp_compact(spent) or "-",
+      online = format_online(online) or "-",
+      rate   = (function()
+        local x = xp_daily.rate(earned, online)
+        return (x and x > 0) and format_xp_compact(x) or "-"
+      end)(),
+    }
+  end
+  local lines = {}
+  for _, b in ipairs(r.buckets) do
+    local c = cells(bucket_label(b.at, r.grain, multi_day), b.earned, b.spent, b.online)
+    c.current = (b.at == today_start)
+    lines[#lines + 1] = c
+  end
+  local total = cells("total", r.totals.earned, r.totals.spent, r.totals.online)
+  local head = { label = r.grain, earned = "earned", spent = "spent",
+                 online = "online", rate = "xp/hr" }
+
+  local w = {}
+  for _, k in ipairs({ "label", "earned", "spent", "online", "rate" }) do
+    w[k] = disp_width(head[k])
+    for _, c in ipairs(lines) do w[k] = math.max(w[k], disp_width(c[k])) end
+    w[k] = math.max(w[k], disp_width(total[k]))
+  end
+
+  local function row(c, styles)
+    local function cell(k, style)
+      local v = c[k]
+      return sp(lpad(v, w[k]), v == "-" and muted or style)
+    end
+    mud.note(
+      sp("  "), sp(rpad(c.label, w.label), styles.label),
+      sp("   "), cell("earned", styles.earned),
+      sp("   "), cell("spent", styles.spent),
+      sp("   "), cell("online", styles.online),
+      sp("   "), cell("rate", styles.rate))
+  end
+
+  row(head, { label = muted, earned = muted, spent = muted, online = muted, rate = muted })
+  -- A run of QUIET_RUN or more empty rows folds into one muted line, so an
+  -- alt's single busy week or the small hours before you logged on don't
+  -- bury the rows that matter. Today's row always prints.
+  local QUIET_RUN = 3
+  local function quiet(i)
+    local b = r.buckets[i]
+    return b.earned == 0 and b.spent == 0 and b.online == 0 and not lines[i].current
+  end
+  local i = 1
+  while i <= #lines do
+    local j = i
+    while j <= #lines and quiet(j) do j = j + 1 end
+    if j - i >= QUIET_RUN then
+      mud.note(sp("  " .. lines[i].label .. " – " .. lines[j - 1].label .. "  ", muted),
+        sp("quiet (" .. plural(j - i, r.grain) .. ")", muted))
+      i = j
+    else
+      local c = lines[i]
+      row(c, {
+        label = c.current and GP.label or nil,
+        earned = XP_COL.earned, spent = XP_COL.spent, rate = XP_COL.rate,
+      })
+      i = i + 1
+    end
+  end
+  if r.dropped > 0 then
+    mud.note(sp(string.format("  (%s not shown — %s)",
+      plural(r.dropped, "earlier " .. r.grain),
+      "the table caps at " .. xp_daily.MAX_ROWS .. " rows"), muted))
+  end
+  local bold = { bold = true }
+  row(total, {
+    label = GP.label,
+    earned = { fg = "light green", bold = true }, spent = { fg = "yellow", bold = true },
+    online = bold, rate = { fg = "cyan", bold = true },
+  })
+
+  -- Footer: how many buckets had gains, the average across those, the best.
+  if r.active > 0 then
+    local unit = r.grain
+    local parts = {
+      sp("  " .. r.active .. " of " .. plural(#r.buckets, unit) .. " played", muted),
+    }
+    if unit == "hour" then parts = { sp("  " .. plural(r.active, "hour") .. " played", muted) } end
+    if r.active > 1 then
+      parts[#parts + 1] = sp(" · avg ", muted)
+      parts[#parts + 1] = sp(format_xp_compact(math.floor(r.totals.earned / r.active + 0.5)),
+        XP_COL.earned)
+      parts[#parts + 1] = sp((unit == "hour" and " an " or " a ") .. unit
+        .. " played · best ", muted)
+      parts[#parts + 1] = sp(bucket_label(r.best.at, r.grain, multi_day))
+      parts[#parts + 1] = sp(" (", muted)
+      parts[#parts + 1] = sp(format_xp_compact(r.best.earned), XP_COL.earned)
+      parts[#parts + 1] = sp(")", muted)
+    end
+    mud.note(table.unpack(parts))
+  end
+
+  -- The window reaches back before anything was recorded: say so, so a
+  -- run of dashes doesn't read as days off.
+  local lo = r.buckets[1] and r.buckets[1].at
+  if lo and xp_daily.bucket_start(first, r.grain) > lo then
+    mud.note(sp("  recorded since " .. os.date("%Y-%m-%d", first) .. " — ", muted),
+      sp(pfx() .. "xp backpopulate", {
+        fg = "light black", underline = true,
+        on_click = function() xp_backfill_start() end,
+      }),
+      sp(" imports earlier sessions from this world's logs", muted))
+  end
+end
+
+-- ---------------------------------------------------------------------
+-- /xp backpopulate — rebuild past days from this world's structured logs.
+-- Every logged line can carry the latest char.info and char.vitals frames of
+-- its session (logs.search opts.gmcp), so one search for every line, newest
+-- first, replays the same xp readings the live ledger would have seen;
+-- xp_daily.make_log_scan turns consecutive pairs into earned/spent/online
+-- per hour. Hours are written as soon as no older line can change them,
+-- with INSERT OR IGNORE, so an hour already recorded is never touched,
+-- re-running only fills gaps, and a cancelled run keeps what it wrote.
+-- Hours of the current hour onward are left to the live ledger.
+-- ---------------------------------------------------------------------
+
+local XP_BACKFILL_QUERY = "."   -- every non-empty line
+
+local xp_backfill = nil
+
+local function xp_backfill_note(...)
+  mud.note(sp("xp: ", GP.label), ...)
+end
+
+local function xp_backfill_write(st, rows)
+  if #rows == 0 then return end
+  db.transaction(function()
+    for _, r in ipairs(rows) do
+      if r.earned > 0 or r.spent > 0 or r.online > 0 then
+        local c = st.chars[r.char]
+        if not c then
+          c = { name = r.char, hours = 0, earned = 0, days = {}, n_days = 0 }
+          st.chars[r.char] = c
+          st.char_order[#st.char_order + 1] = r.char
+        end
+        if xp_store.import(r) then
+          c.hours = c.hours + 1
+          c.earned = c.earned + r.earned
+          local day = os.date("%Y-%m-%d", r.hour)
+          if not c.days[day] then
+            c.days[day] = true
+            c.n_days = c.n_days + 1
+          end
+          if not c.first or r.hour < c.first then c.first = r.hour end
+          if not c.last or r.hour > c.last then c.last = r.hour end
+        else
+          st.known = st.known + 1
+        end
+      end
+    end
+  end)
+end
+
+local function xp_backfill_finish(st, summary)
+  xp_backfill = nil
+  if summary.reason ~= "error" then xp_backfill_write(st, st.scan.finish()) end
+  local muted = { fg = "light black" }
+  if summary.reason == "error" then
+    xp_backfill_note(sp("log import failed — " .. tostring(summary.error), GP.err))
+  elseif summary.reason == "cancelled" then
+    xp_backfill_note(sp("log import stopped. "),
+      sp("Run it again to pick up where it left off.", muted))
+  end
+  local current = gmcp.get("char.info.name")
+  local any = false
+  table.sort(st.char_order, function(x, y) return st.chars[x].earned > st.chars[y].earned end)
+  for _, name in ipairs(st.char_order) do
+    local c = st.chars[name]
+    if c.hours > 0 then
+      if not any then xp_backfill_note(sp("imported from the logs:")) end
+      any = true
+      local span = os.date("%Y-%m-%d", c.first)
+      if os.date("%Y-%m-%d", c.last) ~= span then
+        span = span .. " → " .. os.date("%Y-%m-%d", c.last)
+      end
+      mud.note(sp("  "), sp(title_case(name), GP.char),
+        sp(": "), sp(format_xp_compact(c.earned) .. " xp", XP_COL.earned),
+        sp(string.format(" earned over %s (%s) — ", plural(c.n_days, "day"), span), muted),
+        sp(name == current and (pfx() .. "xp all") or "view", {
+          fg = "light cyan", bold = true, underline = true,
+          on_click = function() show_xp(name, "all") end,
+        }))
+    end
+  end
+  if not any and summary.reason == "complete" then
+    if st.known > 0 then
+      xp_backfill_note(sp("log import done — every hour in the logs was already recorded."))
+    else
+      xp_backfill_note(sp("log import done — no GMCP xp readings found in this world's logs.",
+        muted))
+    end
+  elseif any and st.known > 0 then
+    mud.note(sp(string.format("  (%s already recorded, left as they were)",
+      plural(st.known, "hour")), muted))
+  end
+  if st.unattributed > 0 then
+    local days = st.unattr_day_list
+    table.sort(days)
+    local which = (#days <= 3) and table.concat(days, ", ")
+      or (days[1] .. " … " .. days[#days])
+    xp_backfill_note(sp(string.format("skipped %s on %s (%s) from sessions with no "
+      .. "GMCP char.info in the logs — no way to tell which character they belong to.",
+      plural(st.unattributed, "xp change"), plural(#days, "day"), which), muted))
+  end
+  if summary.structured_logging == false then
+    xp_backfill_note(sp("structured logging is off for this world, so anything since "
+      .. "it was turned off couldn't be searched.", muted))
+  end
+end
+
+local function xp_backfill_search(st, before)
+  local ok, handle = pcall(logs.search, XP_BACKFILL_QUERY, {
+    regex = true, limit = BACKFILL_LIMIT, before = before,
+    gmcp = { "char.info", "char.vitals" },
+  }, {
+    on_hits = function(batch)
+      for _, hit in ipairs(batch) do
+        local g = hit.gmcp or {}
+        local info, vitals = g["char.info"], g["char.vitals"]
+        local who = type(info) == "table" and info.name or nil
+        local xp = type(vitals) == "table" and to_num(vitals.xp) or nil
+        if type(who) ~= "string" or who == "" then
+          -- An xp change we can't file under anyone. Lines, not changes,
+          -- would count every login's first few lines before char.info.
+          who = nil
+          if xp and st.unattr_xp and xp ~= st.unattr_xp then
+            st.unattributed = st.unattributed + 1
+            local day = os.date("%Y-%m-%d", math.floor(hit.t / 1000))
+            if not st.unattr_days[day] then
+              st.unattr_days[day] = true
+              st.unattr_day_list[#st.unattr_day_list + 1] = day
+            end
+          end
+          st.unattr_xp = xp
+        else
+          st.unattr_xp = nil
+        end
+        st.scan.feed(who, xp, math.floor(hit.t / 1000))
+        st.oldest_t = hit.t
+      end
+      xp_backfill_write(st, st.scan.sealed())
+    end,
+    on_progress = function(p)
+      st.days_total = st.days_total or p.dates_total
+      local done = st.days_total - (p.dates_total - p.dates_done)
+      if os.time() - st.last_note < BACKFILL_NOTE_EVERY then return end
+      st.last_note = os.time()
+      xp_backfill_note(sp(string.format("searched %d of %d days of logs…",
+        done, st.days_total), { fg = "light black" }))
+    end,
+    on_done = function(summary)
+      if xp_backfill ~= st then return end
+      -- Too many lines for one search: carry on below the oldest one seen.
+      -- `+ 1` re-reads that millisecond; the scan treats the repeat as a
+      -- zero-length, zero-change pair.
+      if summary.reason == "limit" and st.oldest_t
+          and (not before or st.oldest_t + 1 < before) then
+        xp_backfill_search(st, st.oldest_t + 1)
+        return
+      end
+      xp_backfill_finish(st, summary)
+    end,
+  })
+  if not ok then
+    xp_backfill = nil
+    local msg = tostring(handle)
+    if msg:find('unknown option key: "gmcp"', 1, true) then
+      xp_backfill_note(sp("log import needs a newer Mallard (one whose plugin log "
+        .. "search returns GMCP context).", GP.err))
+    elseif msg:find("permission denied", 1, true) then
+      xp_backfill_note(sp("log import needs permission to search this world's logs and "
+        .. "read char.info / char.vitals — allow them for Discworld Vitals in the "
+        .. "Plugins window.", GP.err))
+    elseif msg:find("not connected", 1, true) then
+      xp_backfill_note(sp("log import only runs while connected.", GP.err))
+    else
+      xp_backfill_note(sp("log import failed — " .. msg, GP.err))
+    end
+    return
+  end
+  st.handle = handle
+end
+
+xp_backfill_start = function()
+  if not xp_store_ok then xp_unavailable() return end
+  if type(logs) ~= "table" or type(logs.search) ~= "function" then
+    xp_backfill_note(sp("log import needs a newer Mallard (plugin log search).", GP.err))
+    return
+  end
+  local cancel = function() if xp_backfill then xp_backfill.handle:cancel() end end
+  if xp_backfill then
+    xp_backfill_note(sp("a log import is already running — "),
+      sp(pfx() .. "xp backpopulate cancel", {
+        fg = "light cyan", bold = true, underline = true, on_click = cancel,
+      }), sp(" to stop it."))
+    return
+  end
+  -- Pending live minutes go in first, so the import's INSERT OR IGNORE sees
+  -- every hour the live ledger already owns.
+  flush_xp_ledger()
+  local st = {
+    scan = xp_daily.make_log_scan{ before = xp_daily.hour_start(now_seconds()) },
+    chars = {}, char_order = {}, known = 0, last_note = os.time(),
+    unattributed = 0, unattr_days = {}, unattr_day_list = {},
+  }
+  xp_backfill = st
+  xp_backfill_note(sp("replaying this world's logs to rebuild daily xp for every "
+    .. "character that's played here — this reads every logged line, so it can "
+    .. "take a minute or two… "),
+    sp(pfx() .. "xp backpopulate cancel", {
+      fg = "light black", underline = true, on_click = cancel,
+    }))
+  xp_backfill_search(st, nil)
+end
+
+-- A disconnect cancels in-flight searches without calling on_done; keep
+-- what was already written and say how to finish.
+world.on("disconnect", function()
+  if not xp_backfill then return end
+  xp_backfill = nil
+  xp_backfill_note(sp("log import interrupted by the disconnect — run "),
+    sp(pfx() .. "xp backpopulate", GP.cmd),
+    sp(" again after reconnecting to finish."))
+end)
+
+mud.command("xp", function(m)
+  local args = ((m and m.args) or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local low = args:lower()
+  if low == "help" or low == "?" then xp_help() return end
+  if low == "backpopulate cancel" then
+    if xp_backfill then xp_backfill.handle:cancel()
+    else xp_backfill_note(sp("no log import is running.")) end
+    return
+  end
+  if low == "backpopulate" then xp_backfill_start() return end
+  if not xp_store_ok then xp_unavailable() return end
+
+  -- Any order: a word that looks like a window is the window, anything else
+  -- names a character.
+  local spec, charname = nil, nil
+  for word in args:gmatch("%S+") do
+    if not spec and window.looks_like_spec(word) then
+      spec = word:lower()
+    else
+      charname = resolve_xp_char(word)
+      if not charname then
+        mud.note(sp("xp: no xp recorded for a character called '" .. word
+          .. "' — try " .. pfx() .. "xp help.", GP.err))
+        return
+      end
+    end
+  end
+  charname = charname or gmcp.get("char.info.name")
+  if type(charname) ~= "string" or charname == "" then
+    mud.note(sp("xp: no character yet — log in first.", GP.err))
+    return
+  end
+  show_xp(charname, spec)
+end, {
+  description = "XP earned and spent per day, with time online and xp/hr.",
+  usage = "xp [<window>] [<character>] | xp backpopulate [cancel] | xp help",
+})
+
+-- The panel's "today" figure and its right-click menu both land here.
+panel:on_message("show_xp", function()
+  local charname = gmcp.get("char.info.name")
+  if type(charname) ~= "string" or charname == "" then
+    mud.note(sp("xp: no character yet — log in first.", GP.err))
+    return
+  end
+  show_xp(charname, nil)
+end)
+
+-- ---------------------------------------------------------------------
 -- Startup hydration — rehydrate the XP buffer + per-character state on
 -- plugin reload. gmcp.on only catches future char.info pushes; on a
 -- mid-session reload the last frame is already gone, so we'd sit with
@@ -2499,3 +3112,4 @@ if type(cached_name) == "string" and cached_name ~= "" then
   hydrate_xp_state(cached_name)
   set_charname(cached_name)
 end
+refresh_xp_today()

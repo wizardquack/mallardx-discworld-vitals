@@ -78,9 +78,21 @@ html, body {
   color: var(--fg);
   letter-spacing: -0.01em;
 }
+.xp-card .xp-today {
+  grid-row: 2;
+  grid-column: 1 / span 2;
+  justify-self: start;
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--fg-muted, #777);
+  cursor: pointer;
+}
+.xp-card .xp-today[hidden] { display: none; }
+.xp-card .xp-today:hover { color: var(--fg); text-decoration: underline; }
 .xp-card .xp-rate {
   grid-row: 2;
   grid-column: 1 / span 2;
+  justify-self: end;
   text-align: right;
   font-variant-numeric: tabular-nums;
   font-size: 10px;

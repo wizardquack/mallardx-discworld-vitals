@@ -15,6 +15,7 @@ const SHIELD_TITLE = {
 
 const xpValueEl = document.getElementById("xp-value");
 const xpRateEl  = document.getElementById("xp-rate");
+const xpTodayEl = document.getElementById("xp-today");
 const chartEl     = document.getElementById("xp-chart");
 const chartLineEl = document.getElementById("xp-chart-line");
 const chartGridEl = document.getElementById("xp-chart-grid");
@@ -69,6 +70,18 @@ function renderBurden(percent) {
   burdenValueEl.textContent = p + "%";
   burdenRowEl.classList.toggle("high", p >= 60);
 }
+
+// "today" figure (xp earned since local midnight). Nil when the setting is
+// off, storage is unavailable or no character is known — hide it then.
+function renderXpToday(today) {
+  if (today != null && today !== "") {
+    xpTodayEl.textContent = "+" + today + " today";
+    xpTodayEl.hidden = false;
+  } else {
+    xpTodayEl.hidden = true;
+  }
+}
+xpTodayEl.addEventListener("click", () => panel.post("show_xp", {}));
 
 function renderXp(xp, xpRate) {
   xpValueEl.textContent = (xp != null && xp !== "") ? xp : "—";
@@ -180,6 +193,7 @@ function applyState(state) {
   if (!state || typeof state !== "object") return;
   currentCharname = state.charname || null;
   renderXp(state.xp, state.xp_rate);
+  renderXpToday(state.xp_today);
   renderChart(state.xp_chart);
   const shields = state.shields || {};
   for (const k of SHIELD_KEYS) renderShield(k, shields[k]);
@@ -198,6 +212,7 @@ if (panel.menu && typeof panel.menu.show === "function") {
     panel.menu.show(e, [
       { header: true, label: header },
       { label: "Show goals", onClick: () => panel.post("show_goals", {}) },
+      { label: "Show daily XP", onClick: () => panel.post("show_xp", {}) },
     ]);
   });
 }
