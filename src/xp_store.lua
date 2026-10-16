@@ -5,8 +5,11 @@
 --   xp_hours  one row per (character, local hour) with the xp earned and
 --             spent in that hour and the seconds spent online. See
 --             src/xp_daily.lua for how the figures are produced.
+--   xp_drops  every xp drop with the second it was seen, so
+--             src/tm_value.lua can match drops to the skill increases they
+--             paid for. Rare (one per advance), so kept forever.
 --
--- Two writers, and they never touch the same row twice:
+-- Two writers, and they never touch the same hour twice:
 --
 --   add       the live ledger, once a minute. UPSERT that ADDS to the row,
 --             since one hour's figures arrive a minute at a time.
@@ -29,6 +32,60 @@ function M.migrate()
       PRIMARY KEY (char, hour)
     )
   ]])
+  db.exec([[
+    CREATE TABLE IF NOT EXISTS xp_drops (
+      char    TEXT    NOT NULL,
+      t       INTEGER NOT NULL,             -- unix seconds
+      amount  INTEGER NOT NULL,             -- xp, positive
+      source  TEXT    NOT NULL DEFAULT ''   -- '' live, 'log' backpopulate
+    )
+  ]])
+  db.exec("CREATE INDEX IF NOT EXISTS xp_drops_char_t ON xp_drops(char, t)")
+end
+
+-- A drop the live ledger saw.
+function M.add_drop(d)
+  db.exec("INSERT INTO xp_drops (char, t, amount) VALUES (?, ?, ?)",
+    { d.char, d.t, d.amount })
+end
+
+-- How far apart a logged drop and a recorded one of the same size can be
+-- and still be the same drop: the live ledger stamps a reading when it's
+-- handled, the log when the line arrived.
+M.DROP_SAME_WITHIN = 5
+
+-- Insert an imported drop unless it's already recorded (live, or by an
+-- earlier import). Unlike hours, drops are imported even where the hour is
+-- already recorded — imports made before drops were kept have none. Returns
+-- true when it was new.
+function M.import_drop(d)
+  local n = db.exec([[
+    INSERT INTO xp_drops (char, t, amount, source)
+      SELECT ?, ?, ?, 'log'
+      WHERE NOT EXISTS (SELECT 1 FROM xp_drops
+                         WHERE char = ? AND amount = ? AND t BETWEEN ? AND ?)
+  ]], { d.char, d.t, d.amount, d.char, d.amount,
+        d.t - M.DROP_SAME_WITHIN, d.t + M.DROP_SAME_WITHIN })
+  return (tonumber(n) or 0) > 0
+end
+
+-- Drops for `char` in [from, to] (either bound may be nil), oldest first,
+-- as { t, amount }.
+function M.load_drops(char, from, to)
+  local sql, params = "SELECT t, amount FROM xp_drops WHERE char = ?", { char }
+  if from then
+    sql = sql .. " AND t >= ?"
+    params[#params + 1] = from
+  end
+  if to then
+    sql = sql .. " AND t <= ?"
+    params[#params + 1] = to
+  end
+  local out = {}
+  for _, r in ipairs(db.query(sql .. " ORDER BY t", params) or {}) do
+    out[#out + 1] = { t = tonumber(r.t), amount = tonumber(r.amount) }
+  end
+  return out
 end
 
 -- Add one ledger row's figures to its hour.

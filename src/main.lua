@@ -22,6 +22,7 @@ local history_store = require("history_store")
 local window        = require("window")
 local xp_daily      = require("xp_daily")
 local xp_store      = require("xp_store")
+local tm_value      = require("tm_value")
 
 local panel = mud.panel("vitals")
 
@@ -478,10 +479,11 @@ end
 -- reported once per failure streak rather than every minute.
 local xp_flush_failing = false
 local function flush_xp_ledger()
-  local rows = xp_ledger.drain()
-  if not xp_store_ok or #rows == 0 then return end
+  local rows, drops = xp_ledger.drain(), xp_ledger.drain_drops()
+  if not xp_store_ok or (#rows == 0 and #drops == 0) then return end
   local ok, err = pcall(db.transaction, function()
     for _, r in ipairs(rows) do xp_store.add(r) end
+    for _, d in ipairs(drops) do xp_store.add_drop(d) end
   end)
   if not ok and not xp_flush_failing then
     mud.note("discworld-vitals: couldn't record daily xp — " .. tostring(err))
@@ -2591,19 +2593,23 @@ end)
 -- quiet ones included:
 --
 --   xp: last week · Quack
---     day          earned    spent    online    xp/hr
---     Thu 10-09     1.20M        -    6h 10m     195k
+--     day          earned      TMs    spent    online    xp/hr
+--     Thu 10-09     1.20M     180k        -    6h 10m     224k
 --     ...
---     total         5.46M    2.30M   31h 20m     174k
---     6 of 7 days played · avg 910k a day played · best Tue 10-14 (1.91M)
+--     total         5.46M     920k    2.30M   31h 20m     204k
+--     6 of 7 days played · avg 1.06M a day played · best Tue 10-14 (2.15M)
 --
 -- Earned and spent are separate because Discworld's xp is UNSPENT xp: a
--- day's net change would let one advance erase a day of hunting. xp/hr is
--- earned per hour online. Pure bucketing lives in src/xp_daily.lua.
+-- day's net change would let one advance erase a day of hunting. TMs is
+-- what the day's TMs would have cost from an optimal teacher
+-- (src/tm_value.lua), read from the skill history; xp/hr, the average and
+-- the best day count it alongside earned. Pure bucketing lives in
+-- src/xp_daily.lua.
 -- ---------------------------------------------------------------------
 
 local XP_COL = {
   earned = { fg = "light green" },
+  tm     = { fg = "light magenta" },
   spent  = { fg = "yellow" },
   rate   = { fg = "cyan" },
 }
@@ -2654,12 +2660,35 @@ local function xp_help()
   local function line(cmd, desc)
     mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
   end
-  mud.note(sp("xp — xp earned (and spent) per day, with time online and xp/hr:", GP.label))
+  mud.note(sp("xp — xp earned, TMs (at an optimal teacher's price) and xp spent per day, "
+    .. "with time online and xp/hr:", GP.label))
   line(p .. "xp",                    "last week, one row a day")
   line(p .. "xp <window>",           "1d 3d 2w 6m 1y today yesterday all")
   line(p .. "xp <character>",        "another character's history (any window)")
   line(p .. "xp backpopulate",       "import past sessions from this world's logs")
   line(p .. "xp-reset",              "clear the panel's xp/hr chart")
+end
+
+-- The window's TMs as { hour, tm } rows for xp_daily.report. Increases
+-- come from the skill history (all of them — a paid increase just outside
+-- the window can still claim a drop inside it), drops from xp_drops with
+-- tm_value's matching margin either side. Nil when the history can't be
+-- read; the report then just has no TMs.
+local function xp_tm_rows(charname, from, to)
+  if not history_ok then return nil end
+  local ok, incs = pcall(history_store.load, charname)
+  if not ok then return nil end
+  local lo = from and from - tm_value.DROP_AFTER - tm_value.DROP_BEFORE or nil
+  local hi = to and to + tm_value.DROP_AFTER + tm_value.DROP_BEFORE or nil
+  local dok, drops = pcall(xp_store.load_drops, charname, lo, hi)
+  if not dok then return nil end
+  local rows = {}
+  for _, tm in ipairs(tm_value.classify(incs, drops)) do
+    if (not from or tm.ts >= from) and (not to or tm.ts < to) then
+      rows[#rows + 1] = { hour = xp_daily.hour_start(tm.ts), tm = tm.value }
+    end
+  end
+  return rows
 end
 
 local function show_xp(charname, spec)
@@ -2679,6 +2708,9 @@ local function show_xp(charname, spec)
   if not ok then
     mud.note(sp("xp: " .. tostring(rows), GP.err))
     return
+  end
+  for _, t in ipairs(xp_tm_rows(charname, win.from, win.to) or {}) do
+    rows[#rows + 1] = t
   end
   local _, first = pcall(xp_store.first_hour, charname)
   first = tonumber(first)
@@ -2700,7 +2732,8 @@ local function show_xp(charname, spec)
   mud.note(sp("xp: ", GP.label), sp(win.label), sp(" · ", muted),
     sp(title_case(charname), GP.char))
 
-  if r.totals.earned == 0 and r.totals.spent == 0 and r.totals.online == 0 then
+  if r.totals.earned == 0 and r.totals.tm == 0 and r.totals.spent == 0
+      and r.totals.online == 0 then
     mud.note(sp("  no xp recorded " .. win.phrase .. ". ", muted),
       sp(pfx() .. "xp all", {
         fg = "light cyan", bold = true, underline = true,
@@ -2715,30 +2748,31 @@ local function show_xp(charname, spec)
   local today_start = xp_daily.bucket_start(now, r.grain)
 
   -- Build every cell first so the columns can be sized to their widest.
-  local function cells(label, earned, spent, online)
+  local function cells(label, b)
     return {
       label  = label,
-      earned = earned > 0 and format_xp_compact(earned) or "-",
-      spent  = spent > 0 and format_xp_compact(spent) or "-",
-      online = format_online(online) or "-",
+      earned = b.earned > 0 and format_xp_compact(b.earned) or "-",
+      tm     = b.tm > 0 and format_xp_compact(b.tm) or "-",
+      spent  = b.spent > 0 and format_xp_compact(b.spent) or "-",
+      online = format_online(b.online) or "-",
       rate   = (function()
-        local x = xp_daily.rate(earned, online)
+        local x = xp_daily.rate(xp_daily.gained(b), b.online)
         return (x and x > 0) and format_xp_compact(x) or "-"
       end)(),
     }
   end
   local lines = {}
   for _, b in ipairs(r.buckets) do
-    local c = cells(bucket_label(b.at, r.grain, multi_day), b.earned, b.spent, b.online)
+    local c = cells(bucket_label(b.at, r.grain, multi_day), b)
     c.current = (b.at == today_start)
     lines[#lines + 1] = c
   end
-  local total = cells("total", r.totals.earned, r.totals.spent, r.totals.online)
-  local head = { label = r.grain, earned = "earned", spent = "spent",
+  local total = cells("total", r.totals)
+  local head = { label = r.grain, earned = "earned", tm = "TMs", spent = "spent",
                  online = "online", rate = "xp/hr" }
 
   local w = {}
-  for _, k in ipairs({ "label", "earned", "spent", "online", "rate" }) do
+  for _, k in ipairs({ "label", "earned", "tm", "spent", "online", "rate" }) do
     w[k] = disp_width(head[k])
     for _, c in ipairs(lines) do w[k] = math.max(w[k], disp_width(c[k])) end
     w[k] = math.max(w[k], disp_width(total[k]))
@@ -2752,19 +2786,22 @@ local function show_xp(charname, spec)
     mud.note(
       sp("  "), sp(rpad(c.label, w.label), styles.label),
       sp("   "), cell("earned", styles.earned),
+      sp("   "), cell("tm", styles.tm),
       sp("   "), cell("spent", styles.spent),
       sp("   "), cell("online", styles.online),
       sp("   "), cell("rate", styles.rate))
   end
 
-  row(head, { label = muted, earned = muted, spent = muted, online = muted, rate = muted })
+  row(head, { label = muted, earned = muted, tm = muted, spent = muted, online = muted,
+               rate = muted })
   -- A run of QUIET_RUN or more empty rows folds into one muted line, so an
   -- alt's single busy week or the small hours before you logged on don't
   -- bury the rows that matter. Today's row always prints.
   local QUIET_RUN = 3
   local function quiet(i)
     local b = r.buckets[i]
-    return b.earned == 0 and b.spent == 0 and b.online == 0 and not lines[i].current
+    return xp_daily.gained(b) == 0 and b.spent == 0 and b.online == 0
+      and not lines[i].current
   end
   local i = 1
   while i <= #lines do
@@ -2778,7 +2815,7 @@ local function show_xp(charname, spec)
       local c = lines[i]
       row(c, {
         label = c.current and GP.label or nil,
-        earned = XP_COL.earned, spent = XP_COL.spent, rate = XP_COL.rate,
+        earned = XP_COL.earned, tm = XP_COL.tm, spent = XP_COL.spent, rate = XP_COL.rate,
       })
       i = i + 1
     end
@@ -2791,7 +2828,8 @@ local function show_xp(charname, spec)
   local bold = { bold = true }
   row(total, {
     label = GP.label,
-    earned = { fg = "light green", bold = true }, spent = { fg = "yellow", bold = true },
+    earned = { fg = "light green", bold = true }, tm = { fg = "light magenta", bold = true },
+    spent = { fg = "yellow", bold = true },
     online = bold, rate = { fg = "cyan", bold = true },
   })
 
@@ -2804,13 +2842,13 @@ local function show_xp(charname, spec)
     if unit == "hour" then parts = { sp("  " .. plural(r.active, "hour") .. " played", muted) } end
     if r.active > 1 then
       parts[#parts + 1] = sp(" · avg ", muted)
-      parts[#parts + 1] = sp(format_xp_compact(math.floor(r.totals.earned / r.active + 0.5)),
-        XP_COL.earned)
+      parts[#parts + 1] = sp(format_xp_compact(
+        math.floor(xp_daily.gained(r.totals) / r.active + 0.5)), XP_COL.earned)
       parts[#parts + 1] = sp((unit == "hour" and " an " or " a ") .. unit
         .. " played · best ", muted)
       parts[#parts + 1] = sp(bucket_label(r.best.at, r.grain, multi_day))
       parts[#parts + 1] = sp(" (", muted)
-      parts[#parts + 1] = sp(format_xp_compact(r.best.earned), XP_COL.earned)
+      parts[#parts + 1] = sp(format_xp_compact(xp_daily.gained(r.best)), XP_COL.earned)
       parts[#parts + 1] = sp(")", muted)
     end
     mud.note(table.unpack(parts))
@@ -2838,7 +2876,9 @@ end
 -- per hour. Hours are written as soon as no older line can change them,
 -- with INSERT OR IGNORE, so an hour already recorded is never touched,
 -- re-running only fills gaps, and a cancelled run keeps what it wrote.
--- Hours of the current hour onward are left to the live ledger.
+-- Hours of the current hour onward are left to the live ledger. Every xp
+-- drop is imported too (unless already recorded), even in hours that were —
+-- the /xp TMs column needs them to tell TMs from paid advances.
 -- ---------------------------------------------------------------------
 
 local XP_BACKFILL_QUERY = "."   -- every non-empty line
@@ -2878,9 +2918,22 @@ local function xp_backfill_write(st, rows)
   end)
 end
 
+local function xp_backfill_write_drops(st)
+  local drops = st.scan.drops()
+  if #drops == 0 then return end
+  db.transaction(function()
+    for _, d in ipairs(drops) do
+      if xp_store.import_drop(d) then st.new_drops = st.new_drops + 1 end
+    end
+  end)
+end
+
 local function xp_backfill_finish(st, summary)
   xp_backfill = nil
-  if summary.reason ~= "error" then xp_backfill_write(st, st.scan.finish()) end
+  if summary.reason ~= "error" then
+    xp_backfill_write(st, st.scan.finish())
+    xp_backfill_write_drops(st)
+  end
   local muted = { fg = "light black" }
   if summary.reason == "error" then
     xp_backfill_note(sp("log import failed — " .. tostring(summary.error), GP.err))
@@ -2908,6 +2961,10 @@ local function xp_backfill_finish(st, summary)
           on_click = function() show_xp(name, "all") end,
         }))
     end
+  end
+  if st.new_drops > 0 then
+    xp_backfill_note(sp(string.format("recorded %s, so /xp can tell TMs from paid advances.",
+      plural(st.new_drops, "xp drop")), muted))
   end
   if not any and summary.reason == "complete" then
     if st.known > 0 then
@@ -2966,6 +3023,7 @@ local function xp_backfill_search(st, before)
         st.oldest_t = hit.t
       end
       xp_backfill_write(st, st.scan.sealed())
+      xp_backfill_write_drops(st)
     end,
     on_progress = function(p)
       st.days_total = st.days_total or p.dates_total
@@ -3027,7 +3085,7 @@ xp_backfill_start = function()
   flush_xp_ledger()
   local st = {
     scan = xp_daily.make_log_scan{ before = xp_daily.hour_start(now_seconds()) },
-    chars = {}, char_order = {}, known = 0, last_note = os.time(),
+    chars = {}, char_order = {}, known = 0, new_drops = 0, last_note = os.time(),
     unattributed = 0, unattr_days = {}, unattr_day_list = {},
   }
   xp_backfill = st

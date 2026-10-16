@@ -264,4 +264,49 @@ test("rate needs a few minutes online", function()
   eq(xd.rate(100000, 1800), 200000, "per hour")
 end)
 
+-- ---------------------------------------------------------------------
+-- Drops and TMs
+-- ---------------------------------------------------------------------
+test("the ledger hands back each drop with its time", function()
+  local l = xd.make_ledger()
+  local t = at(2026, 10, 15, 9)
+  l.observe("quack", 5000, t)
+  l.observe("quack", 6000, t + 10)
+  l.observe("quack", 2000, t + 20)
+  local drops = l.drain_drops()
+  eq(#drops, 1, "one drop")
+  eq(drops[1].t, t + 20, "when")
+  eq(drops[1].amount, 4000, "how much")
+  eq(drops[1].char, "quack", "who")
+  eq(#l.drain_drops(), 0, "drained")
+end)
+
+test("log scan finds drops at the newer line, not in the current hour", function()
+  local now_hour = at(2026, 10, 15, 12)
+  local s = xd.make_log_scan{ before = now_hour }
+  s.feed("quack", 1000, now_hour + 30)       -- current hour: left to live
+  s.feed("quack", 3000, now_hour - 60)
+  s.feed("quack", 9000, now_hour - 600)
+  local drops = s.drops()
+  eq(#drops, 1, "only the older drop")
+  eq(drops[1].t, now_hour - 60, "booked at the newer line")
+  eq(drops[1].amount, 6000, "amount")
+  eq(#s.drops(), 0, "taken")
+end)
+
+test("report sums TMs and counts them as gained", function()
+  local h = at(2026, 10, 14, 10)
+  local rows = {
+    { hour = h, earned = 1000, spent = 0, online = 3600 },
+    { hour = h, tm = 500 },
+    { hour = at(2026, 10, 13, 10), tm = 200 },   -- a day with only a TM
+  }
+  local r = xd.report(rows, { from = at(2026, 10, 13), to = at(2026, 10, 15), grain = "day",
+                              now = at(2026, 10, 15) })
+  eq(r.totals.tm, 700, "total TMs")
+  eq(r.totals.earned, 1000, "earned untouched")
+  eq(r.active, 2, "a TM-only day counts as played")
+  eq(xd.gained(r.best), 1500, "best counts TMs")
+end)
+
 print(string.format("\n%d tests passed", passed))

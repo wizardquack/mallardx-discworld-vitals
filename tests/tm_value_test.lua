@@ -1,0 +1,146 @@
+-- Behaviour tests for src/tm_value.lua.
+-- Run from project root: `lua tests/tm_value_test.lua`.
+
+package.path = "./src/?.lua;" .. package.path
+local tv   = require("tm_value")
+local cost = require("cost")
+
+local passed = 0
+local function test(name, fn)
+  local ok, err = pcall(fn)
+  if ok then
+    passed = passed + 1
+    print("PASS: " .. name)
+  else
+    print("FAIL: " .. name .. " — " .. tostring(err))
+    os.exit(1)
+  end
+end
+
+local function eq(got, want, ctx)
+  assert(got == want,
+    (ctx or "value") .. ": expected " .. tostring(want) .. ", got " .. tostring(got))
+end
+
+-- An exact history row: `levels` gained at `ts`, ending at to_level/to_bonus.
+local function inc(ts, skill, levels, to_level, to_bonus, bonus_delta)
+  return { ts = ts, skill = skill, levels = levels, to_level = to_level,
+           to_bonus = to_bonus, bonus_delta = bonus_delta }
+end
+
+-- What a drop paying for `i` exactly at an optimal teacher's price looks like.
+local function paid_drop(t, i)
+  local _, _, value = tv.increase_price(i)
+  return { t = t, amount = value }
+end
+
+-- ---------------------------------------------------------------------
+-- Pricing
+-- ---------------------------------------------------------------------
+test("a level's value is an optimal teacher's price", function()
+  local lo, hi, value = tv.level_price(400, 300)
+  local cetb = cost.capped_teaching_bonus(300, math.huge, true)
+  eq(value, cost.teach_cost_per_level(400, 300, cetb), "value")
+  eq(hi, cost.self_teach_cost_per_level(400, 300), "self-teach is the ceiling")
+  eq(lo, value, "no guild past 300")
+  assert(value < hi, "optimal teacher is cheaper than self-teaching")
+end)
+
+test("below 300 the floor allows for a guild advance", function()
+  local lo, _, value = tv.level_price(100, 150)
+  eq(lo, math.min(value, cost.guild_advance_cost(100)), "floor")
+end)
+
+test("language skills (no bonus) price without one", function()
+  local lo, hi, value = tv.level_price(50, nil)
+  assert(value > 0 and lo <= value and value <= hi, "a usable range")
+end)
+
+test("a multi-level increase sums its levels", function()
+  local _, _, v1 = tv.level_price(200, 180)
+  local _, _, v2 = tv.level_price(201, 181)
+  local _, _, total = tv.increase_price(inc(0, "x", 2, 202, 182, 2))
+  eq(total, v1 + v2, "two levels")
+end)
+
+-- ---------------------------------------------------------------------
+-- Classification
+-- ---------------------------------------------------------------------
+test("a single level with no drop is a TM", function()
+  local tms = tv.classify({ inc(1000, "magic.spells.special", 1, 431, 300, 1) }, {})
+  eq(#tms, 1, "tms")
+  eq(tms[1].skill, "magic.spells.special", "skill")
+  eq(tms[1].level, 431, "level gained")
+  local _, _, value = tv.level_price(430, 299)
+  eq(tms[1].value, value, "priced before the level")
+end)
+
+test("multi-level increases are never TMs, paid or not", function()
+  local tms = tv.classify({ inc(1000, "fighting.range.fired", 50, 150, 120, 40) }, {})
+  eq(#tms, 0, "tms")
+end)
+
+test("a single level with a matching drop was paid for", function()
+  local i = inc(1000, "x", 1, 401, 300, 1)
+  local tms, paid = tv.classify({ i }, { paid_drop(1030, i) })
+  eq(#tms, 0, "tms")
+  eq(#paid, 1, "paid")
+end)
+
+test("a drop seen long after (idle after advancing) still pays", function()
+  local i = inc(1000, "x", 1, 401, 300, 1)
+  local tms = tv.classify({ i }, { paid_drop(1000 + 40 * 60, i) })
+  eq(#tms, 0, "tms")
+end)
+
+test("a drop the wrong size doesn't pay", function()
+  local i = inc(1000, "x", 1, 401, 300, 1)
+  local d = paid_drop(1010, i)
+  local tms = tv.classify({ i }, { { t = d.t, amount = d.amount * 20 } })
+  eq(#tms, 1, "a 20-level-sized drop is someone else's")
+end)
+
+test("a drop outside the window doesn't pay", function()
+  local i = inc(10000, "x", 1, 401, 300, 1)
+  local tms = tv.classify({ i }, {
+    paid_drop(10000 - tv.DROP_BEFORE - 1, i),
+    paid_drop(10000 + tv.DROP_AFTER + 1, i),
+  })
+  eq(#tms, 1, "tms")
+end)
+
+test("a neighbouring advance keeps its own drop", function()
+  -- A 4-level advance, then a TM 166s later in another skill. The drop
+  -- lands between them; it can only be the advance's.
+  local adv = inc(1000, "people.teaching.magic", 4, 748, 500, 4)
+  local tm  = inc(1166, "magic.methods.physical.healing", 1, 287, 250, 1)
+  local tms, paid = tv.classify({ adv, tm }, { paid_drop(1052, adv) })
+  eq(#tms, 1, "tms")
+  eq(tms[1].skill, "magic.methods.physical.healing", "the TM")
+  eq(paid[1].inc, adv, "the advance paid")
+end)
+
+test("nearest pairs settle first", function()
+  -- Two single levels of the same skill a minute apart, one drop that fits
+  -- either: the closer increase was the paid one.
+  local a = inc(1000, "x", 1, 401, 300, 1)
+  local b = inc(1060, "x", 1, 402, 301, 1)
+  local tms = tv.classify({ a, b }, { paid_drop(1065, b) })
+  eq(#tms, 1, "tms")
+  eq(tms[1].level, 401, "the earlier one was the TM")
+end)
+
+test("string columns from the database are coerced", function()
+  local tms = tv.classify({ { ts = "1000", skill = "x", levels = "1", to_level = "401",
+                              to_bonus = "300", bonus_delta = "1" } }, {})
+  eq(tms[1].ts, 1000, "ts")
+  eq(tms[1].level, 401, "level")
+end)
+
+test("TMs come back oldest first", function()
+  local tms = tv.classify({ inc(3000, "b", 1, 10, 10, 1), inc(1000, "a", 1, 10, 10, 1) }, {})
+  eq(tms[1].skill, "a", "first")
+  eq(tms[2].skill, "b", "second")
+end)
+
+print(string.format("\n%d tests passed", passed))

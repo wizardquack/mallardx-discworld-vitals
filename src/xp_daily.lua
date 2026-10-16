@@ -30,6 +30,10 @@
 -- first reading after a login (or a character switch) is a baseline, never a
 -- gain, so xp earned somewhere we weren't watching is not counted as if we
 -- had seen it happen.
+--
+-- Both also hand back every drop on its own, with the second it was seen:
+-- src/tm_value.lua matches drops to the skill increases they paid for, to
+-- tell paid levels from TMs, and an hour total can't say which drop was when.
 
 local M = {}
 
@@ -97,9 +101,11 @@ M._split_hours = split_hours
 -- Hour accumulator, shared by both producers
 -- ---------------------------------------------------------------------
 
--- Rows keyed by (char, hour): { char, hour, earned, spent, online }.
+-- Rows keyed by (char, hour): { char, hour, earned, spent, online }, plus
+-- the drops behind `spent`: { char, t, amount } in the order seen.
 local function make_hours()
   local rows, order = {}, {}
+  local drops = {}
   local function row(char, hour)
     local key = char .. "\0" .. hour
     local r = rows[key]
@@ -113,7 +119,12 @@ local function make_hours()
   local function delta(char, t, d)
     if d == 0 then return end
     local r = row(char, M.hour_start(t))
-    if d > 0 then r.earned = r.earned + d else r.spent = r.spent - d end
+    if d > 0 then
+      r.earned = r.earned + d
+    else
+      r.spent = r.spent - d
+      drops[#drops + 1] = { char = char, t = t, amount = -d }
+    end
   end
   local function online(char, t0, t1)
     split_hours(t0, t1, function(h, s)
@@ -137,7 +148,13 @@ local function make_hours()
     order = rest
     return out
   end
-  return { delta = delta, online = online, take = take }
+  -- Remove and return every drop so far.
+  local function take_drops()
+    local out = drops
+    drops = {}
+    return out
+  end
+  return { delta = delta, online = online, take = take, take_drops = take_drops }
 end
 
 -- ---------------------------------------------------------------------
@@ -150,6 +167,7 @@ end
 --   ledger.online(char, t0, t1)        -- each tick while connected
 --   ledger.break_session()             -- on disconnect
 --   for _, r in ipairs(ledger.drain()) do store.add(r) end
+--   for _, d in ipairs(ledger.drain_drops()) do store.add_drop(d) end
 function M.make_ledger()
   local hours = make_hours()
   local last_char, last_xp = nil, nil
@@ -183,6 +201,7 @@ function M.make_ledger()
     online        = online,
     break_session = break_session,
     drain         = function() return hours.take(nil) end,
+    drain_drops   = hours.take_drops,
   }
 end
 
@@ -202,6 +221,7 @@ M.ONLINE_GAP_CAP = 3600
 --                               -- char.vitals yet (login screen)
 --   scan.sealed()               -- rows no later hit can change
 --   scan.finish()               -- every remaining row
+--   scan.drops()                -- drops found since the last call
 --
 -- Walking backwards, each hit is compared with the newer one before it: the
 -- xp difference is a change the game reported somewhere in between, booked
@@ -210,9 +230,10 @@ M.ONLINE_GAP_CAP = 3600
 -- every login logs a few lines before its first GMCP frame — so a pair is
 -- only ever formed inside one session.
 --
--- Rows are only produced for hours before `opts.before` (the start of the
--- current hour when the import began): the live ledger is already adding to
--- the hour in progress, and a logged copy of it would be counted twice.
+-- Rows (and drops) are only produced for hours before `opts.before` (the
+-- start of the current hour when the import began): the live ledger is
+-- already adding to the hour in progress, and a logged copy of it would be
+-- counted twice. A drop is final as soon as it's found.
 function M.make_log_scan(opts)
   opts = opts or {}
   local before = opts.before
@@ -259,12 +280,25 @@ function M.make_log_scan(opts)
     return out
   end
 
-  return { feed = feed, sealed = sealed, finish = finish }
+  local function drops()
+    local out = {}
+    for _, d in ipairs(hours.take_drops()) do
+      if before == nil or d.t < before then out[#out + 1] = d end
+    end
+    return out
+  end
+
+  return { feed = feed, sealed = sealed, finish = finish, drops = drops }
 end
 
 -- ---------------------------------------------------------------------
 -- Report
 -- ---------------------------------------------------------------------
+
+-- What a bucket (or the totals) gained: xp earned plus the value of its TMs.
+function M.gained(b)
+  return (b.earned or 0) + (b.tm or 0)
+end
 
 M.MAX_ROWS = 40
 local COARSER = { hour = "day", day = "week", week = "month" }
@@ -278,7 +312,10 @@ local function first_bucket(from, grain)
   return b
 end
 
--- Fold hour rows ({ hour, earned, spent, online }) into report buckets.
+-- Fold hour rows ({ hour, earned, spent, online, tm }) into report
+-- buckets. `tm` is the xp value of the TMs in that hour (src/tm_value.lua);
+-- any field may be missing, so TM rows can be passed alongside the stored
+-- hours as { hour, tm }.
 --
 --   opts.from   window start (unix) or nil = from the first row
 --   opts.to     window end (unix, exclusive) or nil = now
@@ -291,9 +328,10 @@ end
 -- MAX_ROWS and reports how many it dropped.
 --
 -- Returns {
---   grain, buckets = { { at, earned, spent, online }, ... } oldest first,
---   dropped, totals = { earned, spent, online }, active (buckets with any
---   earned xp), best (the bucket with the most earned, or nil)
+--   grain, buckets = { { at, earned, spent, online, tm }, ... } oldest
+--   first, dropped, totals = { earned, spent, online, tm }, active (buckets
+--   with any xp gained — earned or TMs), best (the bucket that gained the
+--   most, or nil)
 -- }
 function M.report(rows, opts)
   opts = opts or {}
@@ -302,7 +340,7 @@ function M.report(rows, opts)
   local stop = opts.to or now
 
   local result = { grain = grain, buckets = {}, dropped = 0,
-                   totals = { earned = 0, spent = 0, online = 0 }, active = 0 }
+                   totals = { earned = 0, spent = 0, online = 0, tm = 0 }, active = 0 }
 
   -- `lo` is where the window really starts; rows before it never count,
   -- even when a coarser bucket (a week) reaches back past it.
@@ -332,7 +370,7 @@ function M.report(rows, opts)
   local buckets, index = {}, {}
   local t = M.bucket_start(lo, grain)
   while t < stop do
-    local b = { at = t, earned = 0, spent = 0, online = 0 }
+    local b = { at = t, earned = 0, spent = 0, online = 0, tm = 0 }
     buckets[#buckets + 1] = b
     index[t] = b
     t = M.bucket_next(t, grain)
@@ -346,10 +384,12 @@ function M.report(rows, opts)
         b.earned = b.earned + (r.earned or 0)
         b.spent  = b.spent  + (r.spent  or 0)
         b.online = b.online + (r.online or 0)
+        b.tm     = b.tm     + (r.tm     or 0)
       end
       tot.earned = tot.earned + (r.earned or 0)
       tot.spent  = tot.spent  + (r.spent  or 0)
       tot.online = tot.online + (r.online or 0)
+      tot.tm     = tot.tm     + (r.tm     or 0)
     end
   end
 
@@ -364,9 +404,9 @@ function M.report(rows, opts)
   result.grain, result.buckets = grain, buckets
 
   for _, b in ipairs(buckets) do
-    if b.earned > 0 then
+    if M.gained(b) > 0 then
       result.active = result.active + 1
-      if not result.best or b.earned > result.best.earned then result.best = b end
+      if not result.best or M.gained(b) > M.gained(result.best) then result.best = b end
     end
   end
   return result
