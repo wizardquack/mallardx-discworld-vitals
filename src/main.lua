@@ -23,6 +23,7 @@ local window        = require("window")
 local xp_daily      = require("xp_daily")
 local xp_store      = require("xp_store")
 local tm_value      = require("tm_value")
+local xp_say        = require("xp_say")
 
 local panel = mud.panel("vitals")
 
@@ -177,6 +178,19 @@ local last_xp = nil
 local xp_ledger = xp_daily.make_ledger()
 local xp_online = false
 
+-- `/xp say session`: xp earned since the connect, fed the ledger's deltas
+-- and online minutes so it agrees with /xp. Saved every tick and picked
+-- back up after a plugin reload — but not once a connect has been seen
+-- since this load, which means it's a new session (see src/xp_say.lua).
+local xp_session = xp_say.make_session()
+local xp_connect_seen = false
+
+-- `/xp say hour` reads the tracker's buffer, which hydrate restores
+-- verbatim with no filler for the time the app was closed. These say how
+-- many of its newest buckets were ticked live since then, and how long the
+-- gap was, so a restored bucket from last night isn't read as this hour's.
+local xp_hour_live, xp_hour_gap = nil, 0
+
 local function announce_xp_gain(raw_xp)
   local n = to_num(raw_xp)
   if not n then return end
@@ -321,7 +335,8 @@ gmcp.on("char.vitals", function(_pkg, data)
     announce_xp_gain(xp)
     local who = gmcp.get("char.info.name")
     if type(who) == "string" and who ~= "" then
-      xp_ledger.observe(who, xp, now_seconds())
+      local now = now_seconds()
+      xp_session.observe(who, xp_ledger.observe(who, xp, now), now)
       xp_online = true
     end
   end
@@ -403,6 +418,9 @@ hydrate_xp_state = function(charname)
   if not charname or charname == "" then return end
   if hydrated_for == charname then return end
   hydrated_for = charname
+  if not xp_connect_seen then
+    xp_session.restore(storage.get("xp_session"), charname, now_seconds())
+  end
   local saved = storage.get("xp_state/" .. charname)
   if type(saved) ~= "table" then return end
 
@@ -425,6 +443,9 @@ hydrate_xp_state = function(charname)
   end
 
   tracker.restore(saved.xp_deltas, saved.baseline_xp)
+  xp_hour_live = 0
+  xp_hour_gap = (type(saved.saved_at) == "number")
+    and math.max(now_seconds() - saved.saved_at, 0) or 0
   if refresh_xp_today then refresh_xp_today() end
 
   if type(saved.last_rate) == "string" and saved.last_rate ~= "" then
@@ -509,6 +530,16 @@ world.on("disconnect", function()
   xp_online = false
   xp_ledger.break_session()
   flush_xp_ledger()
+  xp_session.reset()
+  storage.delete("xp_session")
+end)
+
+-- A connect starts a new session, even if a saved one looks fresh (an app
+-- restarted within a minute or two).
+world.on("connect", function()
+  xp_connect_seen = true
+  xp_session.reset()
+  storage.delete("xp_session")
 end)
 
 -- Single 10s tick drives both the chart series and the headline rate.
@@ -519,6 +550,10 @@ end)
 -- treats each slot as a fixed time step, so we keep advancing it whether or
 -- not anything changed numerically.
 mud.every(XP_BUCKET_SECONDS * 1000, function()
+  -- A tick appends a bucket unless it's only seeding the baseline.
+  if xp_hour_live and tracker.baseline() ~= nil and type(last_xp) == "number" then
+    xp_hour_live = xp_hour_live + 1
+  end
   local r = tracker.tick(last_xp)
   -- Only touch the chart + headline when tick() produced a real rate. A nil
   -- means the tracker is still seeding its baseline (first tick of a fresh
@@ -538,7 +573,10 @@ mud.every(XP_BUCKET_SECONDS * 1000, function()
   if xp_online and type(who) == "string" and who ~= "" then
     local now = now_seconds()
     xp_ledger.online(who, now - XP_BUCKET_SECONDS, now)
+    xp_session.online(who, XP_BUCKET_SECONDS)
   end
+  local saved_session = xp_session.save(now_seconds())
+  if saved_session then storage.set("xp_session", saved_session) end
   flush_xp_ledger()
   refresh_xp_today()
   push_state()
@@ -552,6 +590,7 @@ end)
 -- session (or an idle stretch) is skewing the reported figure.
 mud.command("xp-reset", function()
   tracker.reset()
+  xp_hour_live, xp_hour_gap = nil, 0
   local series = state.xp_chart.series
   for i = #series, 1, -1 do series[i] = nil end
   state.xp_rate = nil
@@ -2666,6 +2705,8 @@ local function xp_help()
   line(p .. "xp <window>",           "1d 3d 2w 6m 1y today yesterday all")
   line(p .. "xp <character>",        "another character's history (any window)")
   line(p .. "xp backpopulate",       "import past sessions from this world's logs")
+  line(p .. "xp say [period]",       "say your xp in game: hour (default), session or today")
+  line(p .. "xp gsay [period]",      "the same, on the group channel")
   line(p .. "xp-reset",              "clear the panel's xp/hr chart")
 end
 
@@ -3108,6 +3149,43 @@ world.on("disconnect", function()
     sp(" again after reconnecting to finish."))
 end)
 
+-- `/xp say` and `/xp gsay`: one sentence about the current character's xp
+-- over the last hour, this session or today, sent to the room or the group.
+-- Zero is said too — "0 xp this session." is an answer. See src/xp_say.lua.
+local XP_SAY_CHANNELS = { say = "say", gsay = "group say" }
+
+local function xp_say_report(channel, period)
+  local who = gmcp.get("char.info.name")
+  if type(who) ~= "string" or who == "" then
+    mud.note(sp("xp: no character yet — log in first.", GP.err))
+    return
+  end
+  local earned, seconds
+  if period == "hour" then
+    earned, seconds = xp_say.hour_window(tracker.deltas(), XP_BUCKET_SECONDS,
+      xp_hour_live, xp_hour_gap)
+  elseif period == "session" then
+    local cur = xp_session.get()
+    if cur and cur.char ~= who then cur = nil end
+    earned, seconds = cur and cur.earned or 0, cur and cur.online or 0
+  else
+    if not xp_store_ok then xp_unavailable() return end
+    flush_xp_ledger()   -- include the minute in progress
+    local ok, rows = pcall(xp_store.load, who, xp_daily.bucket_start(now_seconds(), "day"), nil)
+    if not ok then
+      mud.note(sp("xp: " .. tostring(rows), GP.err))
+      return
+    end
+    earned, seconds = 0, 0
+    for _, r in ipairs(rows) do
+      earned = earned + (tonumber(r.earned) or 0)
+      seconds = seconds + (tonumber(r.online) or 0)
+    end
+  end
+  mud.send(XP_SAY_CHANNELS[channel] .. " "
+    .. xp_say.line(period, earned, seconds, format_xp_compact))
+end
+
 mud.command("xp", function(m)
   local args = ((m and m.args) or ""):gsub("^%s+", ""):gsub("%s+$", "")
   local low = args:lower()
@@ -3118,6 +3196,24 @@ mud.command("xp", function(m)
     return
   end
   if low == "backpopulate" then xp_backfill_start() return end
+
+  -- say / gsay / group [say], then an optional period.
+  local verb, rest = low:match("^(%S+)%s*(.-)$")
+  if verb == "group" then
+    verb = "gsay"
+    rest = rest:gsub("^say%f[%A]%s*", "")
+  end
+  if XP_SAY_CHANNELS[verb] then
+    local period = xp_say.parse_period(rest)
+    if not period then
+      mud.note(sp("xp: '" .. rest .. "' isn't a period — try " .. pfx() .. "xp "
+        .. verb .. " hour, session or today.", GP.err))
+      return
+    end
+    xp_say_report(verb, period)
+    return
+  end
+
   if not xp_store_ok then xp_unavailable() return end
 
   -- Any order: a word that looks like a window is the window, anything else
@@ -3143,7 +3239,8 @@ mud.command("xp", function(m)
   show_xp(charname, spec)
 end, {
   description = "XP earned and spent per day, with time online and xp/hr.",
-  usage = "xp [<window>] [<character>] | xp backpopulate [cancel] | xp help",
+  usage = "xp [<window>] [<character>] | xp say|gsay [hour|session|today] "
+    .. "| xp backpopulate [cancel] | xp help",
 })
 
 -- The panel's "today" figure and its right-click menu both land here.
@@ -3154,6 +3251,13 @@ panel:on_message("show_xp", function()
     return
   end
   show_xp(charname, nil)
+end)
+
+-- The panel's right-click "Say XP" / "Group say XP" submenus.
+panel:on_message("say_xp", function(msg)
+  local channel = type(msg) == "table" and msg.channel or nil
+  local period = type(msg) == "table" and xp_say.parse_period(msg.period) or nil
+  if XP_SAY_CHANNELS[channel] and period then xp_say_report(channel, period) end
 end)
 
 -- ---------------------------------------------------------------------

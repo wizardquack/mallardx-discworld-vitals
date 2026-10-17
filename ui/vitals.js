@@ -206,6 +206,19 @@ function applyState(state) {
 // the panel still works on older hosts, where panel.menu is undefined and the
 // browser's default menu shows instead. The "Show goals" onClick runs in this
 // iframe, so it just posts to the Lua side, which executes the /goals path.
+// The "Say XP" / "Group say XP" submenus: one item per period, sent in game
+// by the Lua side's /xp say path.
+function sayXpItems(channel) {
+  return [
+    ["Last hour", "hour"],
+    ["This session", "session"],
+    ["Today", "day"],
+  ].map(([label, period]) => ({
+    label,
+    onClick: () => panel.post("say_xp", { channel, period }),
+  }));
+}
+
 if (panel.menu && typeof panel.menu.show === "function") {
   document.addEventListener("contextmenu", (e) => {
     const header = currentCharname ? `Vitals: ${currentCharname}` : "Vitals";
@@ -213,6 +226,9 @@ if (panel.menu && typeof panel.menu.show === "function") {
       { header: true, label: header },
       { label: "Show goals", onClick: () => panel.post("show_goals", {}) },
       { label: "Show daily XP", onClick: () => panel.post("show_xp", {}) },
+      { separator: true },
+      { label: "Say XP", submenu: sayXpItems("say") },
+      { label: "Group say XP", submenu: sayXpItems("gsay") },
     ]);
   });
 }

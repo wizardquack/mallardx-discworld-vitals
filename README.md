@@ -44,6 +44,13 @@ played through the world, and only fills hours that aren't already
 recorded. Run it again after updating, even if you already have: it also
 picks up past xp drops, which the TMs column needs to spot paid advances.
 
+To share how it's going, /xp say tells the room what you've earned in the
+last hour (e.g. "412k xp in the last hour."), and /xp gsay says it on the
+group channel. Add session or today for xp since you connected or since
+midnight, with time online and xp/hr: "1.24M xp this session (2h 14m, 553k
+xp/hr)." The same options are under Say XP and Group say XP when you
+right-click the panel.
+
 ## A note on cross-plugin events
 
 This plugin has an optional dependency on
