@@ -27,6 +27,11 @@
 -- The one guess this can't avoid: a single level bought where we weren't
 -- watching (another client, before the logs start) reads as a TM.
 --
+-- Language skills sit outside all of this. They're independent of the xp
+-- system — a level has no xp price, so it can't be a TM worth anything, and
+-- it can't be what an xp drop paid for. classify drops them before matching,
+-- so they neither count as TMs nor claim a drop from a real advance nearby.
+--
 -- Price: what the level costs from an optimal teacher — a specialist with
 -- an unlimited teaching bonus, the same "optimal teacher" the /skill
 -- planner prices goals with. That's the cheapest a player can buy any level
@@ -56,15 +61,20 @@ M.PRICE_SLACK = 0.1
 -- cost.capped_teaching_bonus is what applies.
 local OPTIMAL_ETB = math.huge
 
+-- True for a recorded increase of a language skill ("spoken Dwarfish"),
+-- which `hskills` shows as the only kind of skill with no bonus.
+function M.is_language(inc)
+  return tonumber(inc.to_bonus) == nil
+end
+
 -- Price bounds and value of ONE level, learning `level` → level+1 with
--- `bonus` (the bonus before the level; 0 for language skills, which have
--- none — their price then reduces to the bonus-free formula).
+-- `bonus` (the bonus before the level).
 --   lo     the cheapest it could have been bought for (guild below 300, or
 --          an optimal teacher)
 --   hi     self-teaching it
 --   value  an optimal teacher's price — what a TM is worth
 function M.level_price(level, bonus)
-  bonus = (type(bonus) == "number" and bonus > 0) and bonus or 0
+  bonus = math.max(bonus, 0)
   local cetb = cost.capped_teaching_bonus(bonus, OPTIMAL_ETB, true)
   local optimal = cost.teach_cost_per_level(level, bonus, cetb)
   local self_c = cost.self_teach_cost_per_level(level, bonus)
@@ -83,8 +93,7 @@ function M.increase_price(inc)
   local n = tonumber(inc.levels) or 1
   local to_level = tonumber(inc.to_level)
   local to_bonus = tonumber(inc.to_bonus)
-  local from_bonus = to_bonus and to_bonus - (tonumber(inc.bonus_delta) or 0) or 0
-  to_bonus = to_bonus or 0
+  local from_bonus = to_bonus - (tonumber(inc.bonus_delta) or 0)
   local from_level = to_level - n
   local lo, hi, value = 0, 0, 0
   for i = 0, n - 1 do
@@ -98,7 +107,8 @@ end
 -- Split recorded increases into TMs and paid increases.
 --
 --   increases  { { ts, skill, levels, to_level, to_bonus, bonus_delta }, ... }
---              exact rows from history_store (any order)
+--              exact rows from history_store (any order); language skills
+--              are ignored, and come back in neither list
 --   drops      { { t, amount }, ... } xp drops for the same character
 --
 -- Returns tms, paid:
@@ -107,6 +117,12 @@ end
 --   paid  { { inc, drop }, ... } in no particular order — the increases a
 --         drop was matched to (useful for testing and diagnostics)
 function M.classify(increases, drops)
+  local priced = {}
+  for _, inc in ipairs(increases) do
+    if not M.is_language(inc) then priced[#priced + 1] = inc end
+  end
+  increases = priced
+
   local pairs_ = {}
   for i, inc in ipairs(increases) do
     local lo, hi = M.increase_price(inc)

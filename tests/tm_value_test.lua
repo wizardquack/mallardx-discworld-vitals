@@ -51,11 +51,6 @@ test("below 300 the floor allows for a guild advance", function()
   eq(lo, math.min(value, cost.guild_advance_cost(100)), "floor")
 end)
 
-test("language skills (no bonus) price without one", function()
-  local lo, hi, value = tv.level_price(50, nil)
-  assert(value > 0 and lo <= value and value <= hi, "a usable range")
-end)
-
 test("a multi-level increase sums its levels", function()
   local _, _, v1 = tv.level_price(200, 180)
   local _, _, v2 = tv.level_price(201, 181)
@@ -73,6 +68,25 @@ test("a single level with no drop is a TM", function()
   eq(tms[1].level, 431, "level gained")
   local _, _, value = tv.level_price(430, 299)
   eq(tms[1].value, value, "priced before the level")
+end)
+
+test("language skills are never TMs", function()
+  local lang = inc(1000, "spoken Dwarfish", 1, 19)
+  local tms, paid = tv.classify({ lang }, {})
+  eq(#tms, 0, "tms")
+  eq(#paid, 0, "paid")
+end)
+
+test("a language level can't claim a drop from a real advance", function()
+  -- Same price range as the language level, but the language level sits
+  -- nearer the drop: if it took part it would win, and the advance would
+  -- read as a TM.
+  local adv  = inc(1000, "magic.spells.special", 1, 101, 0, 0)
+  local lang = inc(1090, "written Brindisian", 1, 101)
+  local tms, paid = tv.classify({ adv, lang }, { paid_drop(1100, adv) })
+  eq(#tms, 0, "tms")
+  eq(#paid, 1, "paid")
+  eq(paid[1].inc.skill, "magic.spells.special", "the advance keeps its drop")
 end)
 
 test("multi-level increases are never TMs, paid or not", function()

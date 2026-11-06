@@ -35,7 +35,8 @@ separately rather than wiping out the day's earnings), time online, and xp
 per hour online, with a total and your best day. A TM is valued at what the
 same level would have cost from an optimal teacher; TMs are told apart from
 paid advances in your skill history by whether an xp drop of the right size
-paid for them, and they count towards xp/hr and your best day. Try /xp today (hour by hour), /xp 2w, /xp 6m or /xp all, and
+paid for them, and they count towards xp/hr and your best day. Language
+skills sit outside the xp system, so their levels aren't counted as TMs. Try /xp today (hour by hour), /xp 2w, /xp 6m or /xp all, and
 /xp &lt;character&gt; for an alt. The XP card on the panel shows what you've
 earned since midnight; click it for the breakdown. Run /xp backpopulate
 once to rebuild earlier days from this world's Mallard logs — it replays
