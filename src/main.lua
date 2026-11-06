@@ -414,15 +414,42 @@ end)
 
 local hydrated_for = nil
 
+-- Wipe the rolling xp/hour window: tracker buffer, chart series and headline.
+local function clear_xp_window()
+  tracker.reset()
+  xp_hour_live, xp_hour_gap = nil, 0
+  local series = state.xp_chart.series
+  for i = #series, 1, -1 do series[i] = nil end
+  state.xp_rate = nil
+end
+
+-- A change of character mid-connection (`su`, which fires no disconnect, or a
+-- relog as an alt) leaves the previous character's readings in memory. Their
+-- xp and gp mean nothing next to the new character's: diffed, they'd read as
+-- one giant gain or loss. Drop them so the next reading is a fresh baseline.
+-- gp_was_full stays true until that reading so an alt arriving at full GP
+-- doesn't look like a refill.
+local function forget_previous_character()
+  clear_xp_window()
+  last_xp = nil
+  gp.set(nil, nil)
+  gp_full_armed, gp_was_full = false, true
+end
+
 hydrate_xp_state = function(charname)
   if not charname or charname == "" then return end
   if hydrated_for == charname then return end
+  if hydrated_for then forget_previous_character() end
   hydrated_for = charname
   if not xp_connect_seen then
     xp_session.restore(storage.get("xp_session"), charname, now_seconds())
   end
   local saved = storage.get("xp_state/" .. charname)
-  if type(saved) ~= "table" then return end
+  if type(saved) ~= "table" then
+    if refresh_xp_today then refresh_xp_today() end
+    push_state()
+    return
+  end
 
   -- Restore chart series in-place — preserves the table identity referenced
   -- from state.xp_chart.series, so we don't have to reassign + push twice.
@@ -589,11 +616,7 @@ end)
 -- Useful when starting a fresh grind and the trailing average from an earlier
 -- session (or an idle stretch) is skewing the reported figure.
 mud.command("xp-reset", function()
-  tracker.reset()
-  xp_hour_live, xp_hour_gap = nil, 0
-  local series = state.xp_chart.series
-  for i = #series, 1, -1 do series[i] = nil end
-  state.xp_rate = nil
+  clear_xp_window()
   save_xp_state()
   push_state()
   mud.note("xp-reset: xp/hour tracking cleared.")
