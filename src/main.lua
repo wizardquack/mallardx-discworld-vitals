@@ -41,7 +41,7 @@ local state = {
   burden   = nil,         -- 0..100 | nil
   xp       = nil,         -- formatted string | nil
   xp_rate  = nil,         -- formatted string | nil   (trailing-window xp count)
-  xp_today = nil,         -- compact string | nil      (xp earned since local midnight)
+  xp_today = nil,         -- compact string | nil      (xp + TM value since local midnight)
   xp_chart = {            -- point-in-time xp/hour samples
     enabled = settings.get("show_xp_chart") ~= false,
     series  = {},         -- array of xp/hour numbers, oldest first, max 60
@@ -537,18 +537,6 @@ local function flush_xp_ledger()
     mud.note("discworld-vitals: couldn't record daily xp — " .. tostring(err))
   end
   xp_flush_failing = not ok
-end
-
--- The panel's "today" figure: xp earned since local midnight.
-refresh_xp_today = function()
-  local who = gmcp.get("char.info.name")
-  local today = nil
-  if xp_store_ok and settings.get("show_xp_today") ~= false
-      and type(who) == "string" and who ~= "" then
-    local ok, n = pcall(xp_store.earned_since, who, xp_daily.bucket_start(now_seconds(), "day"))
-    if ok then today = format_xp_compact(n) end
-  end
-  state.xp_today = today
 end
 
 -- A disconnect ends the session: stop booking online minutes, and make the
@@ -2655,23 +2643,24 @@ end)
 -- quiet ones included:
 --
 --   xp: last week · Quack
---     day          earned      TMs    spent    online    xp/hr
---     Thu 10-09     1.20M     180k        -    6h 10m     224k
+--     day          earned      TMs    total    online    xp/hr    spent
+--     Thu 10-09     1.20M     180k    1.38M    6h 10m     224k        -
 --     ...
---     total         5.46M     920k    2.30M   31h 20m     204k
+--     total         5.46M     920k    6.38M   31h 20m     204k    2.30M
 --     6 of 7 days played · avg 1.06M a day played · best Tue 10-14 (2.15M)
 --
 -- Earned and spent are separate because Discworld's xp is UNSPENT xp: a
 -- day's net change would let one advance erase a day of hunting. TMs is
 -- what the day's TMs would have cost from an optimal teacher
--- (src/tm_value.lua), read from the skill history; xp/hr, the average and
--- the best day count it alongside earned. Pure bucketing lives in
--- src/xp_daily.lua.
+-- (src/tm_value.lua), read from the skill history. Total is the two added
+-- up (xp_daily.gained), and it's what xp/hr, the average and the best day
+-- are figured from. Pure bucketing lives in src/xp_daily.lua.
 -- ---------------------------------------------------------------------
 
 local XP_COL = {
   earned = { fg = "light green" },
   tm     = { fg = "light magenta" },
+  total  = { fg = "light white" },
   spent  = { fg = "yellow" },
   rate   = { fg = "cyan" },
 }
@@ -2722,29 +2711,28 @@ local function xp_help()
   local function line(cmd, desc)
     mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
   end
-  mud.note(sp("xp — xp earned, TMs (at an optimal teacher's price) and xp spent per day, "
-    .. "with time online and xp/hr:", GP.label))
+  mud.note(sp("xp — xp earned, TMs (at an optimal teacher's price) and their total per day, "
+    .. "with time online, xp/hr and xp spent:", GP.label))
   line(p .. "xp",                    "last week, one row a day")
   line(p .. "xp <window>",           "1d 3d 2w 6m 1y today yesterday all")
   line(p .. "xp <character>",        "another character's history (any window)")
   line(p .. "xp backpopulate",       "import past sessions from this world's logs")
-  line(p .. "xp say [period]",       "say your xp in game: hour (default), session or today")
-  line(p .. "xp gsay [period]",      "the same, on the group channel")
+  line(p .. "xp say [period] [total]", "say your xp in game: hour (default), session or today")
+  line("",                           "add total to include the value of TMs")
+  line(p .. "xp gsay [period] [total]", "the same, on the group channel")
   line(p .. "xp-reset",              "clear the panel's xp/hr chart")
 end
 
 -- The window's TMs as { hour, tm } rows for xp_daily.report. Increases
--- come from the skill history (all of them — a paid increase just outside
--- the window can still claim a drop inside it), drops from xp_drops with
--- tm_value's matching margin either side. Nil when the history can't be
--- read; the report then just has no TMs.
+-- come from the skill history and drops from xp_drops, each read only as far
+-- past the window as tm_value.reach says can matter. Nil when the history
+-- can't be read; the report then just has no TMs.
 local function xp_tm_rows(charname, from, to)
   if not history_ok then return nil end
-  local ok, incs = pcall(history_store.load, charname)
+  local drop_lo, drop_hi, inc_lo, inc_hi = tm_value.reach(from, to)
+  local ok, incs = pcall(history_store.increases, charname, inc_lo, inc_hi)
   if not ok then return nil end
-  local lo = from and from - tm_value.DROP_AFTER - tm_value.DROP_BEFORE or nil
-  local hi = to and to + tm_value.DROP_AFTER + tm_value.DROP_BEFORE or nil
-  local dok, drops = pcall(xp_store.load_drops, charname, lo, hi)
+  local dok, drops = pcall(xp_store.load_drops, charname, drop_lo, drop_hi)
   if not dok then return nil end
   local rows = {}
   for _, tm in ipairs(tm_value.classify(incs, drops)) do
@@ -2753,6 +2741,37 @@ local function xp_tm_rows(charname, from, to)
     end
   end
   return rows
+end
+
+-- The rows behind a report: the stored hours plus the window's TMs. Nil and
+-- an error when the hours can't be read.
+local function xp_report_rows(charname, from, to)
+  local ok, rows = pcall(xp_store.load, charname, from, to)
+  if not ok then return nil, rows end
+  for _, t in ipairs(xp_tm_rows(charname, from, to) or {}) do
+    rows[#rows + 1] = t
+  end
+  return rows
+end
+
+-- The panel's "today" figure: xp earned plus the value of TMs since local
+-- midnight, the same sum as today's total in /xp. Runs on every tick, which
+-- is why xp_tm_rows only reads around the window. Guarded so a bad row can't
+-- stop the tick before it pushes state.
+refresh_xp_today = function()
+  local who = gmcp.get("char.info.name")
+  local today = nil
+  if xp_store_ok and settings.get("show_xp_today") ~= false
+      and type(who) == "string" and who ~= "" then
+    local ok, n = pcall(function()
+      local now = now_seconds()
+      local from = xp_daily.bucket_start(now, "day")
+      local rows = assert(xp_report_rows(who, from, nil))
+      return xp_daily.gained(xp_daily.report(rows, { from = from, grain = "day", now = now }).totals)
+    end)
+    if ok then today = format_xp_compact(n) end
+  end
+  state.xp_today = today
 end
 
 local function show_xp(charname, spec)
@@ -2768,13 +2787,10 @@ local function show_xp(charname, spec)
   -- longer is a day per row, coarsened by the report if it won't fit.
   local grain = (win.bucket == "hour") and "hour" or "day"
 
-  local ok, rows = pcall(xp_store.load, charname, win.from, win.to)
-  if not ok then
-    mud.note(sp("xp: " .. tostring(rows), GP.err))
+  local rows, rows_err = xp_report_rows(charname, win.from, win.to)
+  if not rows then
+    mud.note(sp("xp: " .. tostring(rows_err), GP.err))
     return
-  end
-  for _, t in ipairs(xp_tm_rows(charname, win.from, win.to) or {}) do
-    rows[#rows + 1] = t
   end
   local _, first = pcall(xp_store.first_hour, charname)
   first = tonumber(first)
@@ -2813,16 +2829,16 @@ local function show_xp(charname, spec)
 
   -- Build every cell first so the columns can be sized to their widest.
   local function cells(label, b)
+    local gained = xp_daily.gained(b)
+    local rate = xp_daily.rate(gained, b.online)
     return {
       label  = label,
       earned = b.earned > 0 and format_xp_compact(b.earned) or "-",
       tm     = b.tm > 0 and format_xp_compact(b.tm) or "-",
-      spent  = b.spent > 0 and format_xp_compact(b.spent) or "-",
+      total  = gained > 0 and format_xp_compact(gained) or "-",
       online = format_online(b.online) or "-",
-      rate   = (function()
-        local x = xp_daily.rate(xp_daily.gained(b), b.online)
-        return (x and x > 0) and format_xp_compact(x) or "-"
-      end)(),
+      rate   = (rate and rate > 0) and format_xp_compact(rate) or "-",
+      spent  = b.spent > 0 and format_xp_compact(b.spent) or "-",
     }
   end
   local lines = {}
@@ -2832,11 +2848,11 @@ local function show_xp(charname, spec)
     lines[#lines + 1] = c
   end
   local total = cells("total", r.totals)
-  local head = { label = r.grain, earned = "earned", tm = "TMs", spent = "spent",
-                 online = "online", rate = "xp/hr" }
+  local head = { label = r.grain, earned = "earned", tm = "TMs", total = "total",
+                 online = "online", rate = "xp/hr", spent = "spent" }
 
   local w = {}
-  for _, k in ipairs({ "label", "earned", "tm", "spent", "online", "rate" }) do
+  for _, k in ipairs({ "label", "earned", "tm", "total", "online", "rate", "spent" }) do
     w[k] = disp_width(head[k])
     for _, c in ipairs(lines) do w[k] = math.max(w[k], disp_width(c[k])) end
     w[k] = math.max(w[k], disp_width(total[k]))
@@ -2851,13 +2867,14 @@ local function show_xp(charname, spec)
       sp("  "), sp(rpad(c.label, w.label), styles.label),
       sp("   "), cell("earned", styles.earned),
       sp("   "), cell("tm", styles.tm),
-      sp("   "), cell("spent", styles.spent),
+      sp("   "), cell("total", styles.total),
       sp("   "), cell("online", styles.online),
-      sp("   "), cell("rate", styles.rate))
+      sp("   "), cell("rate", styles.rate),
+      sp("   "), cell("spent", styles.spent))
   end
 
-  row(head, { label = muted, earned = muted, tm = muted, spent = muted, online = muted,
-               rate = muted })
+  row(head, { label = muted, earned = muted, tm = muted, total = muted, online = muted,
+               rate = muted, spent = muted })
   -- A run of QUIET_RUN or more empty rows folds into one muted line, so an
   -- alt's single busy week or the small hours before you logged on don't
   -- bury the rows that matter. Today's row always prints.
@@ -2879,7 +2896,8 @@ local function show_xp(charname, spec)
       local c = lines[i]
       row(c, {
         label = c.current and GP.label or nil,
-        earned = XP_COL.earned, tm = XP_COL.tm, spent = XP_COL.spent, rate = XP_COL.rate,
+        earned = XP_COL.earned, tm = XP_COL.tm, total = XP_COL.total, rate = XP_COL.rate,
+        spent = XP_COL.spent,
       })
       i = i + 1
     end
@@ -2893,8 +2911,9 @@ local function show_xp(charname, spec)
   row(total, {
     label = GP.label,
     earned = { fg = "light green", bold = true }, tm = { fg = "light magenta", bold = true },
-    spent = { fg = "yellow", bold = true },
+    total = { fg = "light white", bold = true },
     online = bold, rate = { fg = "cyan", bold = true },
+    spent = { fg = "yellow", bold = true },
   })
 
   -- Footer: how many buckets had gains, the average across those, the best.
@@ -2907,12 +2926,12 @@ local function show_xp(charname, spec)
     if r.active > 1 then
       parts[#parts + 1] = sp(" · avg ", muted)
       parts[#parts + 1] = sp(format_xp_compact(
-        math.floor(xp_daily.gained(r.totals) / r.active + 0.5)), XP_COL.earned)
+        math.floor(xp_daily.gained(r.totals) / r.active + 0.5)), XP_COL.total)
       parts[#parts + 1] = sp((unit == "hour" and " an " or " a ") .. unit
         .. " played · best ", muted)
       parts[#parts + 1] = sp(bucket_label(r.best.at, r.grain, multi_day))
       parts[#parts + 1] = sp(" (", muted)
-      parts[#parts + 1] = sp(format_xp_compact(xp_daily.gained(r.best)), XP_COL.earned)
+      parts[#parts + 1] = sp(format_xp_compact(xp_daily.gained(r.best)), XP_COL.total)
       parts[#parts + 1] = sp(")", muted)
     end
     mud.note(table.unpack(parts))
@@ -3174,27 +3193,31 @@ end)
 
 -- `/xp say` and `/xp gsay`: one sentence about the current character's xp
 -- over the last hour, this session or today, sent to the room or the group.
--- Zero is said too — "0 xp this session." is an answer. See src/xp_say.lua.
+-- Zero is said too — "0 xp this session." is an answer. Basis "total" adds
+-- the value of the period's TMs, as in /xp's total column. See src/xp_say.lua.
 local XP_SAY_CHANNELS = { say = "say", gsay = "group say" }
 
-local function xp_say_report(channel, period)
+local function xp_say_report(channel, period, basis)
   local who = gmcp.get("char.info.name")
   if type(who) ~= "string" or who == "" then
     mud.note(sp("xp: no character yet — log in first.", GP.err))
     return
   end
-  local earned, seconds
+  local earned, seconds, from
   if period == "hour" then
     earned, seconds = xp_say.hour_window(tracker.deltas(), XP_BUCKET_SECONDS,
       xp_hour_live, xp_hour_gap)
+    from = now_seconds() - seconds
   elseif period == "session" then
     local cur = xp_session.get()
     if cur and cur.char ~= who then cur = nil end
     earned, seconds = cur and cur.earned or 0, cur and cur.online or 0
+    from = cur and cur.start or now_seconds()
   else
     if not xp_store_ok then xp_unavailable() return end
     flush_xp_ledger()   -- include the minute in progress
-    local ok, rows = pcall(xp_store.load, who, xp_daily.bucket_start(now_seconds(), "day"), nil)
+    from = xp_daily.bucket_start(now_seconds(), "day")
+    local ok, rows = pcall(xp_store.load, who, from, nil)
     if not ok then
       mud.note(sp("xp: " .. tostring(rows), GP.err))
       return
@@ -3205,8 +3228,21 @@ local function xp_say_report(channel, period)
       seconds = seconds + (tonumber(r.online) or 0)
     end
   end
+  local amount = earned
+  if basis == "total" then
+    if not xp_store_ok then xp_unavailable() return end
+    flush_xp_ledger()   -- TMs are told from paid levels by the drops
+    -- Refuse rather than say "incl. TMs" over a figure that doesn't.
+    local tms = xp_tm_rows(who, from, nil)
+    if not tms then
+      mud.note(sp("xp: couldn't read the skill history, so TMs can't be counted. "
+        .. pfx() .. "xp " .. channel .. " still works without total.", GP.err))
+      return
+    end
+    for _, t in ipairs(tms) do amount = amount + t.tm end
+  end
   mud.send(XP_SAY_CHANNELS[channel] .. " "
-    .. xp_say.line(period, earned, seconds, format_xp_compact))
+    .. xp_say.line(period, amount, seconds, format_xp_compact, basis))
 end
 
 mud.command("xp", function(m)
@@ -3227,13 +3263,13 @@ mud.command("xp", function(m)
     rest = rest:gsub("^say%f[%A]%s*", "")
   end
   if XP_SAY_CHANNELS[verb] then
-    local period = xp_say.parse_period(rest)
+    local period, basis = xp_say.parse_args(rest)
     if not period then
-      mud.note(sp("xp: '" .. rest .. "' isn't a period — try " .. pfx() .. "xp "
-        .. verb .. " hour, session or today.", GP.err))
+      mud.note(sp("xp: '" .. basis .. "' isn't an option — try " .. pfx() .. "xp "
+        .. verb .. " hour, session or today, with total to include TMs.", GP.err))
       return
     end
-    xp_say_report(verb, period)
+    xp_say_report(verb, period, basis)
     return
   end
 
@@ -3262,7 +3298,7 @@ mud.command("xp", function(m)
   show_xp(charname, spec)
 end, {
   description = "XP earned and spent per day, with time online and xp/hr.",
-  usage = "xp [<window>] [<character>] | xp say|gsay [hour|session|today] "
+  usage = "xp [<window>] [<character>] | xp say|gsay [hour|session|today] [total] "
     .. "| xp backpopulate [cancel] | xp help",
 })
 
@@ -3280,7 +3316,8 @@ end)
 panel:on_message("say_xp", function(msg)
   local channel = type(msg) == "table" and msg.channel or nil
   local period = type(msg) == "table" and xp_say.parse_period(msg.period) or nil
-  if XP_SAY_CHANNELS[channel] and period then xp_say_report(channel, period) end
+  local basis = type(msg) == "table" and msg.basis == "total" and "total" or "earned"
+  if XP_SAY_CHANNELS[channel] and period then xp_say_report(channel, period, basis) end
 end)
 
 -- ---------------------------------------------------------------------

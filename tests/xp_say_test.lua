@@ -57,6 +57,41 @@ test("parse_period: anything else is nil", function()
 end)
 
 -- ---------------------------------------------------------------------
+-- parse_args
+-- ---------------------------------------------------------------------
+
+local function parsed(text)
+  local period, basis = xs.parse_args(text)
+  return tostring(period) .. "/" .. tostring(basis)
+end
+
+test("parse_args: nothing means the hour, earned", function()
+  eq(parsed(nil), "hour/earned")
+  eq(parsed(""), "hour/earned")
+  eq(parsed("  "), "hour/earned")
+end)
+
+test("parse_args: a period alone stays earned", function()
+  eq(parsed("session"), "session/earned")
+  eq(parsed("TODAY"), "day/earned")
+end)
+
+test("parse_args: total works alone, and either side of the period", function()
+  eq(parsed("total"), "hour/total")
+  eq(parsed("today total"), "day/total")
+  eq(parsed("Total session"), "session/total")
+  eq(parsed("today tms"), "day/total")
+  eq(parsed("today earned"), "day/earned")
+end)
+
+test("parse_args: names the word that doesn't fit", function()
+  eq(parsed("week"), "nil/week")
+  eq(parsed("today week"), "nil/week")
+  eq(parsed("today hour"), "nil/hour")
+  eq(parsed("total earned"), "nil/earned")
+end)
+
+-- ---------------------------------------------------------------------
 -- hour_window
 -- ---------------------------------------------------------------------
 
@@ -202,6 +237,16 @@ end)
 test("line: a session too short for a rate, or for a duration", function()
   eq(xs.line("session", 1200, 120, fmt), "1200 xp this session (2m).")
   eq(xs.line("session", 0, 0, fmt), "0 xp this session.")
+end)
+
+test("line: a total says it includes TMs, and its rate is the total's", function()
+  eq(xs.line("day", 3360000, 20400, fmt, "total"),
+     "3.36M xp incl. TMs today (5h 40m, 593k xp/hr).")
+  eq(xs.line("session", 1240000, 8040, fmt, "total"),
+     "1.24M xp incl. TMs this session (2h 14m, 555k xp/hr).")
+  eq(xs.line("hour", 412000, 3600, fmt, "total"), "412k xp incl. TMs in the last hour.")
+  eq(xs.line("hour", 96000, 720, fmt, "total"), "96k xp incl. TMs in the last 12m (480k xp/hr).")
+  eq(xs.line("session", 0, 0, fmt, "total"), "0 xp incl. TMs this session.")
 end)
 
 print(string.format("\n%d passed", passed))

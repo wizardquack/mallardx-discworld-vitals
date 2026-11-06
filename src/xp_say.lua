@@ -5,6 +5,7 @@
 --   96k xp in the last 12m (480k xp/hr).
 --   1.24M xp this session (2h 14m, 553k xp/hr).
 --   3.10M xp today (5h 40m, 547k xp/hr).
+--   3.36M xp incl. TMs today (5h 40m, 593k xp/hr).
 --
 -- The three periods read from three different sources, each the one that
 -- already answers that question elsewhere in the plugin:
@@ -13,11 +14,14 @@
 --            minute) — the same trailing hour the panel's xp/hr figure is.
 --   session  a running total since the connect (make_session below), fed
 --            the GMCP ledger's deltas so it agrees with /xp.
---   day      the hour store since local midnight — the panel's "today".
+--   day      the hour store since local midnight.
 --
--- Earned only: xp spent at the guild, and the value of TMs, are left to the
--- /xp table. Rates divide by time online (the ledger's minute-per-tick
--- accounting), not wall clock, so session and day agree with /xp.
+-- Earned by default. Asking for "total" adds the value of the period's TMs,
+-- the same sum as /xp's total column, and the sentence says so; main.lua
+-- works out the TMs, which here is just a bigger number with a different
+-- label. xp spent at the guild is left to the /xp table. Rates divide by
+-- time online (the ledger's minute-per-tick accounting), not wall clock, so
+-- session and day agree with /xp.
 --
 -- Pure Lua, no host-API dependencies: main.lua injects the number format and
 -- does the sending. See tests/xp_say_test.lua.
@@ -41,6 +45,32 @@ local PERIODS = {
 function M.parse_period(word)
   if word == nil or word == "" then return M.DEFAULT end
   return PERIODS[word:lower()]
+end
+
+-- What to count: "earned", or "total" for earned plus the value of TMs.
+M.DEFAULT_BASIS = "earned"
+
+local BASES = {
+  earned = "earned",
+  total = "total", tm = "total", tms = "total",
+}
+
+-- The words after `/xp say`: a period and what to count, either, both or
+-- neither, in any order. Returns period, basis, or nil and the word that
+-- didn't fit.
+function M.parse_args(text)
+  local period, basis = nil, nil
+  for word in (text or ""):gmatch("%S+") do
+    local lw = word:lower()
+    if PERIODS[lw] and not period then
+      period = PERIODS[lw]
+    elseif BASES[lw] and not basis then
+      basis = BASES[lw]
+    else
+      return nil, word
+    end
+  end
+  return period or M.DEFAULT, basis or M.DEFAULT_BASIS
 end
 
 -- ---------------------------------------------------------------------
@@ -177,22 +207,24 @@ local function rate(earned, seconds)
   return math.floor(earned * 3600 / seconds + 0.5)
 end
 
--- The line to say. `period` is "hour", "session" or "day"; `earned` the xp
--- earned in it; `seconds` the hour's span, or the session's / day's time
+-- The line to say. `period` is "hour", "session" or "day"; `amount` the xp
+-- to report for it; `seconds` the hour's span, or the session's / day's time
 -- online. `fmt` renders a number (main.lua's compact format: 640k, 1.24M).
-function M.line(period, earned, seconds, fmt)
+-- `basis` "total" says the amount includes TMs.
+function M.line(period, amount, seconds, fmt, basis)
   fmt = fmt or tostring
-  earned = earned or 0
+  amount = amount or 0
   seconds = seconds or 0
+  local noun = (basis == "total") and "xp incl. TMs" or "xp"
   local dur = M.format_duration(seconds)
-  local r = (seconds >= M.MIN_RATE_SPAN) and (fmt(rate(earned, seconds)) .. " xp/hr") or nil
+  local r = (seconds >= M.MIN_RATE_SPAN) and (fmt(rate(amount, seconds)) .. " xp/hr") or nil
 
   if period == "hour" then
     -- A full hour's xp IS its rate, so there's nothing to add in brackets.
     if seconds >= M.HOUR or not dur then
-      return fmt(earned) .. " xp in the last hour."
+      return fmt(amount) .. " " .. noun .. " in the last hour."
     end
-    return fmt(earned) .. " xp in the last " .. dur
+    return fmt(amount) .. " " .. noun .. " in the last " .. dur
       .. (r and (" (" .. r .. ").") or ".")
   end
 
@@ -200,8 +232,8 @@ function M.line(period, earned, seconds, fmt)
   local extra = {}
   extra[#extra + 1] = dur
   extra[#extra + 1] = r
-  if #extra == 0 then return fmt(earned) .. " xp " .. what .. "." end
-  return fmt(earned) .. " xp " .. what .. " (" .. table.concat(extra, ", ") .. ")."
+  if #extra == 0 then return fmt(amount) .. " " .. noun .. " " .. what .. "." end
+  return fmt(amount) .. " " .. noun .. " " .. what .. " (" .. table.concat(extra, ", ") .. ")."
 end
 
 return M

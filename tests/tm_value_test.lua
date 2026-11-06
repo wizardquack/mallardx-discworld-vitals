@@ -151,6 +151,40 @@ test("string columns from the database are coerced", function()
   eq(tms[1].level, 401, "level")
 end)
 
+test("reach reads enough that a narrowed classify matches a full one", function()
+  -- The window starts at 100000. The advance is stamped before it, close
+  -- enough to claim the drop nearest the TM, so it has to be read.
+  local from = 100000
+  local adv  = inc(from - tv.DROP_AFTER - 200, "a", 1, 401, 300, 1)
+  local tm   = inc(from + 100, "b", 1, 401, 300, 1)
+  local old  = inc(from - 90000, "c", 1, 401, 300, 1)
+  local drop = paid_drop(from - 250, adv)
+  local incs, drops = { old, adv, tm }, { drop, paid_drop(from - 90000 + 5, old) }
+
+  local drop_lo, drop_hi, inc_lo, inc_hi = tv.reach(from, nil)
+  eq(drop_hi, nil, "no upper bound on drops")
+  eq(inc_hi, nil, "no upper bound on increases")
+  local near_incs, near_drops = {}, {}
+  for _, i in ipairs(incs) do
+    if i.ts >= inc_lo then near_incs[#near_incs + 1] = i end
+  end
+  for _, d in ipairs(drops) do
+    if d.t >= drop_lo then near_drops[#near_drops + 1] = d end
+  end
+  eq(#near_incs, 2, "the long-gone increase isn't read")
+  eq(#near_drops, 1, "the long-gone drop isn't read")
+
+  local function in_window(tms)
+    local out = {}
+    for _, t in ipairs(tms) do
+      if t.ts >= from then out[#out + 1] = t.skill end
+    end
+    return table.concat(out, ",")
+  end
+  eq(in_window(tv.classify(near_incs, near_drops)), in_window(tv.classify(incs, drops)),
+     "same TMs in the window")
+end)
+
 test("TMs come back oldest first", function()
   local tms = tv.classify({ inc(3000, "b", 1, 10, 10, 1), inc(1000, "a", 1, 10, 10, 1) }, {})
   eq(tms[1].skill, "a", "first")

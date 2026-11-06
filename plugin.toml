@@ -67,8 +67,8 @@ description = "Show a small chart of point-in-time XP/hour values over the last 
 [settings.show_xp_today]
 type = "bool"
 default = true
-label = "Show XP earned today"
-description = "Show the XP earned since midnight on the XP card. Click it for the daily breakdown (/xp)."
+label = "Show XP gained today"
+description = "Show the XP gained since midnight, TMs included, on the XP card. Click it for the daily breakdown (/xp)."
 
 [settings.show_xp_gains]
 type = "bool"

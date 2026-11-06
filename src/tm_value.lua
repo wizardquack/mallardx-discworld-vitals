@@ -104,6 +104,19 @@ function M.increase_price(inc)
   return lo, hi, value
 end
 
+-- What classify needs to see to settle the TMs of the window [from, to]
+-- (either bound may be nil): drop_lo, drop_hi, inc_lo, inc_hi. Drops reach
+-- as far as a TM inside the window could be paid from. Increases reach
+-- further, because one just outside the window can claim a drop inside it;
+-- anything beyond inc_lo/inc_hi can't touch those drops, so leaving it out
+-- changes nothing.
+function M.reach(from, to)
+  local margin = M.DROP_AFTER + M.DROP_BEFORE
+  return from and from - margin or nil, to and to + margin or nil,
+         from and from - margin - M.DROP_AFTER or nil,
+         to and to + margin + M.DROP_BEFORE or nil
+end
+
 -- Split recorded increases into TMs and paid increases.
 --
 --   increases  { { ts, skill, levels, to_level, to_bonus, bonus_delta }, ... }

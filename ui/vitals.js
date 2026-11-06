@@ -71,7 +71,7 @@ function renderBurden(percent) {
   burdenRowEl.classList.toggle("high", p >= 60);
 }
 
-// "today" figure (xp earned since local midnight). Nil when the setting is
+// "today" figure (xp plus TM value since local midnight). Nil when the setting is
 // off, storage is unavailable or no character is known — hide it then.
 function renderXpToday(today) {
   if (today != null && today !== "") {
@@ -209,14 +209,20 @@ function applyState(state) {
 // The "Say XP" / "Group say XP" submenus: one item per period, sent in game
 // by the Lua side's /xp say path.
 function sayXpItems(channel) {
-  return [
+  const periods = [
     ["Last hour", "hour"],
     ["This session", "session"],
     ["Today", "day"],
-  ].map(([label, period]) => ({
-    label,
-    onClick: () => panel.post("say_xp", { channel, period }),
+  ];
+  const items = (suffix, basis) => periods.map(([label, period]) => ({
+    label: label + suffix,
+    onClick: () => panel.post("say_xp", { channel, period, basis }),
   }));
+  return [
+    ...items("", "earned"),
+    { separator: true },
+    ...items(" with TMs", "total"),
+  ];
 }
 
 if (panel.menu && typeof panel.menu.show === "function") {

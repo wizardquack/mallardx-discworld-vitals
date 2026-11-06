@@ -124,14 +124,6 @@ function M.load(char, from, to)
   return db.query(sql .. " ORDER BY hour", params) or {}
 end
 
--- Total earned by `char` since `from`.
-function M.earned_since(char, from)
-  local rows = db.query(
-    "SELECT COALESCE(SUM(earned), 0) AS n FROM xp_hours WHERE char = ? AND hour >= ?",
-    { char, from }) or {}
-  return rows[1] and tonumber(rows[1].n) or 0
-end
-
 -- The earliest recorded hour for `char`, or nil when there's none.
 function M.first_hour(char)
   local rows = db.query("SELECT MIN(hour) AS h FROM xp_hours WHERE char = ?", { char }) or {}

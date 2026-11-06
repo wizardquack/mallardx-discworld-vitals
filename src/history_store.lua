@@ -137,6 +137,24 @@ function M.load(char, opts)
   return increases or {}, refreshes or {}
 end
 
+-- Exact increases for `char` stamped in [from, to] (either bound may be nil).
+-- The panel's "today" figure reads this every tick, so it skips everything
+-- load does that a report doesn't need.
+function M.increases(char, from, to)
+  local sql, params = [[
+    SELECT ts, skill, levels, bonus_delta, to_level, to_bonus
+      FROM skill_increases WHERE char = ?]], { char }
+  if from then
+    sql = sql .. " AND ts >= ?"
+    params[#params + 1] = from
+  end
+  if to then
+    sql = sql .. " AND ts <= ?"
+    params[#params + 1] = to
+  end
+  return db.query(sql, params) or {}
+end
+
 -- Distinct skill names with exact history for `char` — lets /skill-history
 -- resolve skills that never appear in `skills raw` (languages: "spoken
 -- Dwarfish").
