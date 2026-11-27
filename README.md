@@ -23,6 +23,18 @@ below 300. Use /primaries add &lt;skill&gt; or /primaries rm &lt;skill&gt; when
 the list is wrong or incomplete (a fool's two chosen primaries, say), and
 /primaries reset to go back to the guild's list.
 
+/char puts a character on one screen: their guild level (the average of
+their primaries) and how much it's gone up in the last 30 days, the last
+year and since the skill history starts; their lifetime xp split by skill
+tree, with every skill priced along the cheapest path (the guild for a
+primary below 300, then an optimal teacher); how their skills spread
+across level bands; their age and lifetime xp per hour of age; and xp per
+hour online over the last week, month, year and all time. Click a tree, or
+type /char magic or /char ma.sp, to break it down further, and /char
+&lt;character&gt; for an alt. Age comes from typing `score` in game. Between
+`score`s it's carried forward by your time online. /char backpopulate finds
+each character's latest `score` in this world's logs.
+
 It also keeps a history of your skill increases — TMs, advances, and
 teaching alike. Whenever you type `hskills` in game, every line it prints
 is recorded with its exact time. Increases `hskills` never showed (a

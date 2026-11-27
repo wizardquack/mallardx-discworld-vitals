@@ -25,6 +25,7 @@ local xp_store      = require("xp_store")
 local tm_value      = require("tm_value")
 local xp_say        = require("xp_say")
 local guild_primaries = require("guild_primaries")
+local char_sheet    = require("char_sheet")
 
 local panel = mud.panel("vitals")
 
@@ -2756,6 +2757,11 @@ local function show_primaries(charname)
 
   local snap = storage.get("skills/" .. charname)
   local levels = (type(snap) == "table" and type(snap.level) == "table") and snap.level or nil
+  if levels then
+    mud.note(sp("  guild level ", muted),
+      sp(tostring(char_sheet.guild_level(levels, set)), GP.target),
+      sp("  (the average of these, rounded down)", muted))
+  end
   local w = 0
   for _, path in ipairs(list) do w = math.max(w, #path) end
   local below = 0
@@ -3553,6 +3559,486 @@ panel:on_message("say_xp", function(msg)
   local basis = type(msg) == "table" and msg.basis == "total" and "total" or "earned"
   if XP_SAY_CHANNELS[channel] and period then xp_say_report(channel, period, basis) end
 end)
+
+-- ---------------------------------------------------------------------
+-- /char — one screen about a character: guild level and how it's moved,
+-- lifetime xp by skill tree (each skill priced along the cheapest path),
+-- how their skills spread across level bands, their age and xp/hr. Tree
+-- rows drill down (/char magic, /char magic.spells). The math lives in
+-- src/char_sheet.lua; this is the host side and the layout.
+--
+-- Age comes from `score`, captured passively whenever you type it (the
+-- plugin never sends it) and carried forward by time online since.
+-- /char backpopulate finds the newest reading per character in the logs.
+-- ---------------------------------------------------------------------
+
+local function age_key(charname) return "age/" .. charname end
+
+-- Keep the newest reading per character. True when it was newer.
+local function remember_age(charname, age, at, logins)
+  if type(charname) ~= "string" or charname == "" or not age or not at then return false end
+  local prev = storage.get(age_key(charname))
+  if type(prev) == "table" and tonumber(prev.at) and tonumber(prev.at) >= at then
+    return false
+  end
+  storage.set(age_key(charname), { age = age, at = at, logins = logins })
+  return true
+end
+
+mud.trigger(char_sheet.AGE_PATTERN, function(m)
+  if not m then return end
+  local age = char_sheet.parse_age(m.age and tostring(m.age))
+  if not age then return end
+  remember_age(gmcp.get("char.info.name"), age, now_seconds(), tonumber(m.logins))
+end)
+
+-- Age now and the reading it's carried forward from, or nil.
+local function char_age(charname)
+  local sample = storage.get(age_key(charname))
+  if type(sample) ~= "table" or not tonumber(sample.at) then return nil end
+  local rows = {}
+  if xp_store_ok then
+    local ok, r = pcall(xp_store.load, charname, tonumber(sample.at) - 3600, nil)
+    if ok and type(r) == "table" then rows = r end
+  end
+  return char_sheet.age_now(sample, rows), sample
+end
+
+-- "213d 6h", or "6h 2m" under a day.
+local function format_age(s)
+  if type(s) ~= "number" then return "?" end
+  local d = math.floor(s / 86400)
+  local h = math.floor((s % 86400) / 3600)
+  if d > 0 then return string.format("%dd %dh", d, h) end
+  return string.format("%dh %dm", h, math.floor((s % 3600) / 60))
+end
+
+-- "May 26", or "May 26 2025" when it isn't this year.
+local function short_date(t)
+  if os.date("%Y", t) == os.date("%Y", now_seconds()) then return os.date("%b %d", t) end
+  return os.date("%b %d %Y", t)
+end
+
+local CHAR_BAR_WIDTH = 20
+local CHAR_BAND_BAR_WIDTH = 10
+
+-- xp/hr windows on the strip: label, /xp window spec.
+local CHAR_RATE_WINDOWS = {
+  { "week", "1w" }, { "month", "1m" }, { "year", "1y" }, { "all", "all" },
+}
+
+-- XP per hour online over a /xp window, the same figure as /xp's total row.
+local function window_rate(charname, spec, now)
+  local win = window.parse(spec, now)
+  if not win then return nil end
+  local rows = xp_report_rows(charname, win.from, win.to)
+  if not rows then return nil end
+  local r = xp_daily.report(rows, { from = win.from, to = win.to, grain = "day", now = now })
+  return xp_daily.rate(xp_daily.gained(r.totals), r.totals.online)
+end
+
+local show_char               -- forward: rows link back into it
+local show_char_backpopulate  -- forward: the age-unknown hint links to it
+
+local function char_help()
+  local p = pfx()
+  local function line(cmd, desc)
+    mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
+  end
+  mud.note(sp("char — guild level, lifetime xp by skill tree, level spread, age and xp/hr:",
+    GP.label))
+  line(p .. "char",                  "your current character")
+  line(p .. "char <tree>",           "one tree or branch broken down: magic, ma.sp, fi.me")
+  line(p .. "char <character>",      "an alt (add a tree to drill in)")
+  line(p .. "char refresh",          "re-fetch skills + stats from the MUD")
+  line(p .. "char backpopulate",     "find each character's age in this world's logs")
+  mud.note(sp("  lifetime xp prices every skill along the cheapest path: your guild below "
+    .. "300 for a primary, then an optimal teacher.", { fg = "light black" }))
+  mud.note(sp("  age comes from typing ", { fg = "light black" }), sp("score", GP.cmd),
+    sp(" in game; it's carried forward by your time online.", { fg = "light black" }))
+end
+
+-- The guild level line: now, plus how far it's come in 30 days, a year and
+-- since the skill history starts (whichever of those the history reaches).
+local function print_guild_level(charname, levels)
+  local set, info = character_primaries(charname)
+  if not set or next(set) == nil then
+    mud.note(sp("  guild level ", { fg = "light black" }), sp("unknown", GP.warn),
+      sp(" — ", { fg = "light black" }),
+      sp(pfx() .. "primaries", {
+        fg = "light cyan", bold = true, underline = true,
+        on_click = function() show_primaries(charname) end,
+      }))
+    return
+  end
+  local muted = { fg = "light black" }
+  local now_gl = char_sheet.guild_level(levels, set)
+  local out = {
+    sp("  guild level ", muted),
+    sp(tostring(now_gl), {
+      bold = true, underline = true,
+      on_click = function() show_primaries(charname) end,
+    }),
+  }
+  if info and info.partial then out[#out + 1] = sp(" (some primaries unknown)", GP.warn) end
+
+  local rows
+  if history_ok then
+    local ok, incs, refs = pcall(history_store.load, charname, nil)
+    if ok then rows = skill_history.reconstruct(incs, refs) end
+  end
+  local start = rows and char_sheet.history_start(rows)
+  if start then
+    local now = now_seconds()
+    local parts = {}
+    local function gain_since(t, label)
+      local gl = char_sheet.guild_level(char_sheet.levels_at(levels, rows, t, set), set)
+      parts[#parts + 1] = { gain = now_gl - gl, label = label }
+    end
+    if now - 30 * 86400 > start then gain_since(now - 30 * 86400, "in 30d") end
+    if now - 365 * 86400 > start then gain_since(now - 365 * 86400, "in a year") end
+    gain_since(start - 1, "since " .. short_date(start))
+    for i, p in ipairs(parts) do
+      out[#out + 1] = sp(i == 1 and "   " or " · ", muted)
+      out[#out + 1] = sp(string.format("%+d", p.gain), p.gain > 0 and GP.afford or muted)
+      out[#out + 1] = sp(" " .. p.label, muted)
+    end
+  end
+  mud.note(table.unpack(out))
+end
+
+-- Lifetime xp under `node` (nil = every tree): one row per child, biggest
+-- first, each with a bar against the biggest and its share of the total.
+-- Branch rows drill down. Returns the total and whether any row is a branch.
+local function print_lifetime(charname, snap, cost_map, node, unpriced)
+  local muted = { fg = "light black" }
+  local rows, total = char_sheet.breakdown(snap.level, cost_map, node)
+  if #rows == 0 then
+    mud.note(sp("  no levelled skills" .. (node and (" under " .. node) or "") .. ".", muted))
+    return 0, false
+  end
+  -- Billions keep two decimals: "1.6B" hides 50M either way.
+  local total_s = total >= 1e9 and string.format("%.2fB", total / 1e9) or format_xp_short(total)
+  mud.note(sp("  lifetime xp  ", muted), sp("~" .. total_s, GP.optimal),
+    sp("  (estimated, cheapest path)", muted))
+
+  local function label_of(e) return node and e.path:sub(#node + 2) or e.path end
+  local wl, wx = 0, 0
+  for _, e in ipairs(rows) do
+    wl = math.max(wl, disp_width(label_of(e)))
+    wx = math.max(wx, #format_xp_short(e.xp))
+  end
+  local biggest = rows[1].xp
+  for _, e in ipairs(rows) do
+    local label = label_of(e)
+    local name_style = e.branch
+      and { fg = "cyan", underline = true, on_click = function() show_char(charname, e.path) end }
+      or GP.skill
+    local bar = char_sheet.bar(biggest > 0 and e.xp / biggest or 0, CHAR_BAR_WIDTH)
+    local out = {
+      sp("    "), sp(label, name_style),
+      sp(string.rep(" ", wl - disp_width(label)) .. "  " .. lpad(format_xp_short(e.xp), wx),
+        GP.target),
+      sp("  "),
+    }
+    if bar ~= "" then out[#out + 1] = sp(bar, { fg = "magenta" }) end
+    out[#out + 1] = sp(string.rep(" ", CHAR_BAR_WIDTH - disp_width(bar))
+      .. " " .. lpad(char_sheet.percent(e.xp, total), 4), muted)
+    if not e.branch and e.level then
+      out[#out + 1] = sp("  level " .. e.level, muted)
+    end
+    mud.note(table.unpack(out))
+  end
+
+  local missing = {}
+  for _, path in ipairs(unpriced or {}) do
+    if char_sheet.under(path, node) then missing[#missing + 1] = path end
+  end
+  if #missing > 0 then
+    mud.note(sp(string.format("    %s not counted (no bonus reading or stats): ",
+      plural(#missing, "skill")), GP.warn),
+      sp(table.concat(missing, ", "), GP.skill))
+  end
+  local any_branch = false
+  for _, e in ipairs(rows) do any_branch = any_branch or e.branch end
+  return total, any_branch
+end
+
+-- Leaf skills per hundred-level band, two columns, bars against the
+-- fullest band.
+local function print_bands(levels, node)
+  local muted = { fg = "light black" }
+  local b = char_sheet.level_bands(levels, node)
+  if #b.bands == 0 then
+    if b.below > 0 then
+      mud.note(sp(string.format("  skills by level  all %d below 100", b.below), muted))
+    end
+    return
+  end
+  local most = 0
+  for _, band in ipairs(b.bands) do most = math.max(most, band.count) end
+  local wc = #tostring(most)
+  local function cell(band)
+    local bar = char_sheet.bar(most > 0 and band.count / most or 0, CHAR_BAND_BAR_WIDTH)
+    local parts = {
+      sp(string.format("%4ds ", band.from), muted),
+    }
+    if bar ~= "" then parts[#parts + 1] = sp(bar, { fg = "magenta" }) end
+    parts[#parts + 1] = sp(string.rep(" ", CHAR_BAND_BAR_WIDTH - disp_width(bar))
+      .. " " .. lpad(tostring(band.count), wc), band.count > 0 and GP.target or muted)
+    return parts
+  end
+  mud.note(sp("  skills by level" .. (b.below > 0
+    and string.format("  (%d more below 100)", b.below) or ""), muted))
+  local half = math.ceil(#b.bands / 2)
+  for i = 1, half do
+    local out = { sp("  ") }
+    for _, s in ipairs(cell(b.bands[i])) do out[#out + 1] = s end
+    local right = b.bands[i + half]
+    if right then
+      out[#out + 1] = sp("     ")
+      for _, s in ipairs(cell(right)) do out[#out + 1] = s end
+    end
+    mud.note(table.unpack(out))
+  end
+end
+
+-- Age and xp/hr: lifetime xp over age, then xp earned per hour online over
+-- the /xp windows, each linking to its /xp table.
+local function print_rates(charname, lifetime_xp)
+  local muted = { fg = "light black" }
+  local age, sample = char_age(charname)
+  if age and age > 0 then
+    local rate = lifetime_xp and lifetime_xp > 0 and math.floor(lifetime_xp * 3600 / age + 0.5)
+    local out = { sp("  age ", muted), sp(format_age(age), GP.target) }
+    if rate then
+      out[#out + 1] = sp("  ·  ", muted)
+      out[#out + 1] = sp(format_xp_short(rate) .. " xp/hr", GP.optimal)
+      out[#out + 1] = sp(" lifetime", muted)
+    end
+    out[#out + 1] = sp(string.format("  (score %s ago)",
+      format_duration(now_seconds() - tonumber(sample.at))), muted)
+    mud.note(table.unpack(out))
+  else
+    mud.note(sp("  age unknown — type ", muted), sp("score", GP.cmd),
+      sp(" in game, or ", muted),
+      sp(pfx() .. "char backpopulate", {
+        fg = "light cyan", bold = true, underline = true,
+        on_click = function() show_char_backpopulate() end,
+      }), sp(" to find it in your logs", muted))
+  end
+
+  if not xp_store_ok then return end
+  flush_xp_ledger()
+  local now = now_seconds()
+  -- A year that reaches back past the first recorded hour is just "all".
+  local _, first = pcall(xp_store.first_hour, charname)
+  first = tonumber(first)
+  local out = { sp("  xp/hr online  ", muted) }
+  local any = false
+  for _, w in ipairs(CHAR_RATE_WINDOWS) do
+    if w[2] == "1y" and first and first > now - 365 * 86400 then goto continue end
+    local rate = window_rate(charname, w[2], now)
+    if #out > 1 then out[#out + 1] = sp(" · ", muted) end
+    out[#out + 1] = sp(w[1] .. " ", muted)
+    out[#out + 1] = sp(rate and format_xp_short(rate) or "–", {
+      bold = rate ~= nil, underline = true,
+      on_click = function() show_xp(charname, w[2]) end,
+    })
+    any = any or rate ~= nil
+    ::continue::
+  end
+  if any then mud.note(table.unpack(out)) end
+end
+
+-- `node` nil = the whole character; a tree or branch path = that subtree.
+show_char = function(charname, node)
+  local muted = { fg = "light black" }
+  local snap = storage.get("skills/" .. charname)
+  local levels = (type(snap) == "table" and type(snap.level) == "table") and snap.level or nil
+
+  local head = { sp("char: ", GP.label), sp(title_case(charname), GP.char) }
+  if node then
+    head[#head + 1] = sp("  ·  ", muted)
+    head[#head + 1] = sp(node, { fg = "cyan", bold = true })
+    head[#head + 1] = sp("   ")
+    head[#head + 1] = sp("all trees", {
+      fg = "light cyan", underline = true,
+      on_click = function() show_char(charname, nil) end,
+    })
+  else
+    local _, info = character_primaries(charname)
+    if info then
+      head[#head + 1] = sp("  ·  " .. info.guild_label, GP.skill)
+      if info.spec_label then head[#head + 1] = sp("  ·  " .. info.spec_label, GP.skill) end
+    end
+  end
+  mud.note(table.unpack(head))
+
+  if not levels then
+    mud.note(sp("  no skills yet — ", GP.warn),
+      sp(pfx() .. "char refresh", {
+        fg = "light cyan", bold = true, underline = true,
+        on_click = function() refresh_progress() end,
+      }), sp(" fetches them", muted))
+    return
+  end
+
+  if not node then print_guild_level(charname, levels) end
+  local prim_set = character_primaries(charname)
+  local cost_map, unpriced = char_sheet.skill_costs(snap, prim_set, char_stats(charname))
+  local total, any_branch = print_lifetime(charname, snap, cost_map, node, unpriced)
+  -- When every row is a single skill its level is already on the row.
+  if any_branch then print_bands(levels, node) end
+  if not node then print_rates(charname, total) end
+  print_freshness_line(charname, "char refresh")
+end
+
+-- ---------------------------------------------------------------------
+-- /char backpopulate — the newest `score` age line per character in this
+-- world's logs. Hits arrive newest first, so the first one seen for each
+-- character is theirs; a reading already stored that's newer is kept.
+-- ---------------------------------------------------------------------
+
+local char_age_import
+
+local function char_note(...) mud.note(sp("char: ", GP.label), ...) end
+
+show_char_backpopulate = function()
+  if type(logs) ~= "table" or type(logs.search) ~= "function" then
+    char_note(sp("finding ages in the logs needs a newer Mallard (plugin log search).", GP.err))
+    return
+  end
+  if char_age_import then
+    char_note(sp("already searching the logs for ages."))
+    return
+  end
+  local st = { found = {}, order = {}, unattributed = 0 }
+  char_age_import = st
+  char_note(sp("searching this world's logs for score's age line…"))
+  local ok, handle = pcall(logs.search, char_sheet.AGE_PATTERN, {
+    regex = true, limit = BACKFILL_LIMIT, gmcp = { "char.info" },
+  }, {
+    on_hits = function(batch)
+      for _, hit in ipairs(batch) do
+        local info = hit.gmcp and hit.gmcp["char.info"]
+        local who = type(info) == "table" and info.name or nil
+        local age, logins = char_sheet.parse_age_line(hit.text)
+        if age then
+          if type(who) ~= "string" or who == "" then
+            st.unattributed = st.unattributed + 1
+          else
+            local at = math.floor(hit.t / 1000)
+            local cur = st.found[who]
+            if not cur then st.order[#st.order + 1] = who end
+            if not cur or at > cur.at then
+              st.found[who] = { age = age, at = at, logins = logins }
+            end
+          end
+        end
+      end
+    end,
+    on_done = function()
+      if char_age_import ~= st then return end
+      char_age_import = nil
+      local muted = { fg = "light black" }
+      if #st.order == 0 then
+        char_note(sp("no score age lines in the logs — type "), sp("score", GP.cmd),
+          sp(" in game and it's picked up from then on."))
+        return
+      end
+      for _, who in ipairs(st.order) do
+        local f = st.found[who]
+        local newer = remember_age(who, f.age, f.at, f.logins)
+        char_note(sp(title_case(who), GP.char),
+          sp(string.format("  %s old on %s", format_age(f.age), short_date(f.at))),
+          sp(newer and "  saved" or "  (already had a newer reading)", muted))
+      end
+      if st.unattributed > 0 then
+        char_note(sp(string.format("skipped %s from sessions with no GMCP char.info.",
+          plural(st.unattributed, "age line")), muted))
+      end
+    end,
+  })
+  if not ok then
+    char_age_import = nil
+    local msg = tostring(handle)
+    if msg:find("permission denied", 1, true) then
+      char_note(sp("finding ages needs permission to search this world's logs and read "
+        .. "char.info — allow them for Discworld Vitals in the Plugins window.", GP.err))
+    elseif msg:find("not connected", 1, true) then
+      char_note(sp("the log search only runs while connected.", GP.err))
+    else
+      char_note(sp("log search failed — " .. msg, GP.err))
+    end
+    return
+  end
+  st.handle = handle
+end
+
+world.on("disconnect", function()
+  if not char_age_import then return end
+  char_age_import = nil
+  char_note(sp("log search interrupted by the disconnect — run "),
+    sp(pfx() .. "char backpopulate", GP.cmd), sp(" again after reconnecting."))
+end)
+
+-- A character with a skills snapshot, matched case-insensitively.
+local function resolve_char_name(word)
+  local lw = word:lower()
+  if type(storage.get("skills/" .. lw)) == "table" then return lw end
+  if type(storage.get("skills/" .. word)) == "table" then return word end
+  return nil
+end
+
+mud.command("char", function(m)
+  local args = ((m and m.args) or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local low = args:lower()
+  if low == "help" or low == "?" then char_help() return end
+  if low == "refresh" then refresh_progress() return end
+  if low == "backpopulate" then show_char_backpopulate() return end
+
+  local words = {}
+  for w in args:gmatch("%S+") do words[#words + 1] = w end
+  local charname
+  if words[1] and #words <= 2 then
+    charname = resolve_char_name(words[1])
+    if charname then table.remove(words, 1) end
+  end
+  charname = charname or goal_charname()
+  if not charname or charname == "" then
+    mud.note(sp("char: no character yet — log in first.", GP.err))
+    return
+  end
+  if #words > 1 then char_help() return end
+
+  local node
+  if words[1] then
+    local snap = storage.get("skills/" .. charname)
+    local levels = (type(snap) == "table" and type(snap.level) == "table") and snap.level or {}
+    local leaves = char_sheet.leaves(levels)
+    local branches = {}
+    for path in pairs(levels) do
+      if not leaves[path] then branches[#branches + 1] = path end
+    end
+    local path, candidates = planner.resolve_skill(words[1], branches)
+    if not path then
+      if #candidates > 0 then
+        mud.note(sp("char: '" .. words[1] .. "' is ambiguous — did you mean:", GP.err))
+        for _, c in ipairs(candidates) do mud.note(sp("  " .. c, GP.skill)) end
+      else
+        mud.note(sp("char: no tree, branch or character matches '" .. words[1] .. "'", GP.err),
+          sp(" — for a single skill try "), sp(pfx() .. "skill " .. words[1], GP.cmd))
+      end
+      return
+    end
+    node = path
+  end
+  show_char(charname, node)
+end, {
+  description = "Guild level, lifetime xp by skill tree, level spread, age and xp/hr.",
+  usage = "char [<character>] [<tree>] | char refresh | char backpopulate",
+})
 
 -- ---------------------------------------------------------------------
 -- Startup hydration — rehydrate the XP buffer + per-character state on
