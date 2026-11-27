@@ -191,4 +191,19 @@ test("a bonus met but level not still prices the level reading", function()
   assert(info.target.as_level.cost.optimal > 0, "unmet level priced")
 end)
 
+test("a primary below 300 prices the climb with guild advancement", function()
+  local opts = { path = "fighting.melee.sword", level = 100, bonus = 190,
+                 stats = STATS, target = 260 }
+  local plain = skill_query.describe(opts)
+  opts.primary = true
+  local prim = skill_query.describe(opts)
+  eq(plain.primary, false, "not primary by default")
+  eq(prim.primary, true, "primary passed through")
+  local want = forecast.cost_to_target(prim.mult, 100, 260,
+    planner.scenarios_for(true)[1].methods)
+  eq(prim.target.as_level.cost.optimal, want.total_xp, "guild-aware optimal")
+  assert(prim.target.as_level.cost.optimal < plain.target.as_level.cost.optimal,
+    "the guild makes it cheaper")
+end)
+
 print(string.format("\n%d skill_query tests passed.", passed))

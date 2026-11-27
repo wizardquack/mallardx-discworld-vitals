@@ -13,6 +13,16 @@ feed it — add an optional number (e.g. /skill ma.sp.of 550) to see what
 level a target bonus needs and what bonus a target level gives, with a
 one-click "add goal" for either.
 
+Goal and target costs know your guild's primary skills, which your guild
+teaches up to level 300 more cheaply than any player can: below 300 a
+primary is priced at the guild rate, and /skill marks it "primary". The
+plugin works them out from the guild and specialisation Discworld reports
+over GMCP (every guild, specialisation, order and priesthood is covered).
+/primaries lists them with your current levels and how many are still
+below 300. Use /primaries add &lt;skill&gt; or /primaries rm &lt;skill&gt; when
+the list is wrong or incomplete (a fool's two chosen primaries, say), and
+/primaries reset to go back to the guild's list.
+
 It also keeps a history of your skill increases — TMs, advances, and
 teaching alike. Whenever you type `hskills` in game, every line it prints
 is recorded with its exact time. Increases `hskills` never showed (a
@@ -34,7 +44,8 @@ total of those two, time online, xp per hour online, and xp spent
 (Discworld's xp is unspent xp, so advancing at your guild is counted
 separately rather than wiping out the day's earnings), with a total row and
 your best day. A TM is valued at what the same level would have cost from
-an optimal teacher; TMs are told apart from paid advances in your skill
+an optimal teacher, or at the guild rate for one of your primaries below
+level 300; TMs are told apart from paid advances in your skill
 history by whether an xp drop of the right size paid for them. The total is
 what xp/hr and your best day are based on. Language
 skills sit outside the xp system, so their levels aren't counted as TMs. Try /xp today (hour by hour), /xp 2w, /xp 6m or /xp all, and

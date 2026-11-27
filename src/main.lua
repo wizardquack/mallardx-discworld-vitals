@@ -24,6 +24,7 @@ local xp_daily      = require("xp_daily")
 local xp_store      = require("xp_store")
 local tm_value      = require("tm_value")
 local xp_say        = require("xp_say")
+local guild_primaries = require("guild_primaries")
 
 local panel = mud.panel("vitals")
 
@@ -349,8 +350,24 @@ end)
 -- identity without holding its own gmcp grant. (Behaviour unchanged from
 -- v0.3.x; the rewrite only touches the panel UI.)
 -- ---------------------------------------------------------------------
+-- Remember each character's guild + specialisation so their primaries are
+-- known offline too (/goals, /skill, /xp all work from storage). Written
+-- only when it changes; seen_at dates the change.
+local function remember_guild(name, guild, guildspec)
+  if type(name) ~= "string" or name == "" or guild == nil then return end
+  local rec = { guild = tostring(guild), guildspec = tostring(guildspec or "") }
+  local prev = storage.get("guild/" .. name)
+  if type(prev) == "table" and prev.guild == rec.guild
+      and prev.guildspec == rec.guildspec then
+    return
+  end
+  rec.seen_at = now_seconds()
+  storage.set("guild/" .. name, rec)
+end
+
 gmcp.on("char.info", function(_pkg, data)
   if type(data) ~= "table" then return end
+  remember_guild(data.name, data.guild, data.guildspec)
   -- char.info is the first wire-side hint of who we're logged in as.
   -- Hydrate is idempotent per (charname) — repeated info updates with the
   -- same name don't re-hydrate. A name change (alt switch) triggers a
@@ -1360,6 +1377,50 @@ local function char_stats(charname)
   return (type(s) == "table") and s.stats or nil
 end
 
+-- ---------------------------------------------------------------------
+-- Guild primaries — the guild's set (src/guild_primaries.lua, from the
+-- guild/guildspec remember_guild stored) with the character's /primaries
+-- corrections on top, stored at primaries/<charname> as { add, rm } sets.
+-- ---------------------------------------------------------------------
+
+local function primaries_overrides(charname)
+  local ov = storage.get("primaries/" .. charname)
+  if type(ov) ~= "table" then ov = {} end
+  ov.add = (type(ov.add) == "table") and ov.add or {}
+  ov.rm  = (type(ov.rm)  == "table") and ov.rm  or {}
+  return ov
+end
+
+-- set, info, rec, ov: the effective primaries set (nil when neither the
+-- guild nor any override tells us anything), the guild_primaries.lookup
+-- result (nil when the guild is unknown/unseen), the stored guild record
+-- and the overrides.
+local function character_primaries(charname)
+  if not charname or charname == "" then return nil end
+  local rec = storage.get("guild/" .. charname)
+  if type(rec) ~= "table" then rec = nil end
+  local info = rec and guild_primaries.lookup(rec.guild, rec.guildspec) or nil
+  local ov = primaries_overrides(charname)
+  if not info and next(ov.add) == nil and next(ov.rm) == nil then
+    return nil, nil, rec, ov
+  end
+  return guild_primaries.apply_overrides(info and info.set, ov), info, rec, ov
+end
+
+-- For tm_value.classify: true for a primary, false for a skill known not to
+-- be one, nil when we can't say (no guild, or an incomplete set — fools'
+-- choices, a wizard with no order yet). Nil predicate when nothing's known.
+local function primary_predicate(charname)
+  local set, info, _, ov = character_primaries(charname)
+  if not set then return nil end
+  local complete = info ~= nil and not info.partial
+  return function(skill)
+    if set[skill] then return true end
+    if ov.rm[skill] or complete then return false end
+    return nil
+  end
+end
+
 -- Assemble the inputs planner.plan needs from stored per-character state.
 local function plan_inputs(charname)
   local skills = storage.get("skills/" .. charname)
@@ -1368,6 +1429,7 @@ local function plan_inputs(charname)
     stats      = char_stats(charname),
     goals      = load_goals(charname),
     current_xp = last_xp,
+    primaries  = character_primaries(charname),
   }
 end
 
@@ -2460,18 +2522,23 @@ local function show_skill(charname, query, target)
   local bonus_v  = (has_snap and snap.bonus) and snap.bonus[path] or nil
   local stats    = char_stats(charname)
 
+  local prim_set = character_primaries(charname)
   local info = skill_query.describe({
-    path = path, level = level, bonus = bonus_v, stats = stats, target = target })
+    path = path, level = level, bonus = bonus_v, stats = stats, target = target,
+    primary = guild_primaries.is_primary(prim_set, path) })
 
   local muted = { fg = "light black" }
 
   -- Header: the same "name: " lead-in the rest of the family uses ("goals:",
   -- "goal added:") — bold label, cyan-bold skill path, then its abbreviation in
   -- the skill cyan so it reads as a lighter echo of the path.
-  mud.note(
+  local head = {
     sp("skill: ", GP.label),
     sp(path, { fg = "cyan", bold = true }),
-    sp("  ·  " .. skill_data.abbreviate(path), GP.skill))
+    sp("  ·  " .. skill_data.abbreviate(path), GP.skill),
+  }
+  if info.primary then head[#head + 1] = sp("  ·  primary", GP.afford) end
+  mud.note(table.unpack(head))
 
   -- Current level / bonus, joined by the family's muted "·" separator. (The
   -- multiplicator M still drives the target readings below, but it's an
@@ -2605,6 +2672,173 @@ end, {
   aliases = "sk",
 })
 
+-- ---------------------------------------------------------------------
+-- /primaries — the character's guild primaries: the set guild_primaries
+-- derives from their GMCP guild + guildspec, with per-character add/rm
+-- corrections for what it can't know (fools' two chosen primaries, a guild
+-- or order name we don't recognise, a wiki table that's out of date). These
+-- feed /goals and /skill (guild advancement below 300) and the TM value.
+-- ---------------------------------------------------------------------
+
+local function primaries_help()
+  local p = pfx()
+  local function line(cmd, desc)
+    mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
+  end
+  mud.note(sp("primaries — your guild's primary skills (guild-taught to level 300):", GP.label))
+  line(p .. "primaries",              "list them with your current levels")
+  line(p .. "primaries add <skill>",  "count a skill as primary")
+  line(p .. "primaries rm <skill>",   "stop counting a skill as primary")
+  line(p .. "primaries reset",        "drop your adds/removes, back to the guild's list")
+  line(p .. "primaries help",         "show this help")
+  mud.note(sp("  used by "), sp(p .. "goals", GP.cmd), sp(", "), sp(p .. "skill", GP.cmd),
+    sp(" (guild prices below 300) and the TM value in "), sp(p .. "xp", GP.cmd))
+end
+
+-- Guilds stop teaching primaries here.
+local PRIMARY_GUILD_MAX = require("cost").GUILD_TEACH_MAX_LEVEL
+
+-- Why info.partial is set (unknown_spec is worded inline, with the name).
+local PRIMARY_PARTIAL_NOTE = {
+  no_spec      = "no specialisation yet — showing only the primaries every one of them shares",
+  fools_choice = "plus the two you chose — add them with ",
+}
+
+local function show_primaries(charname)
+  local set, info, rec, ov = character_primaries(charname)
+  local muted = { fg = "light black" }
+
+  local head = { sp("primaries: ", GP.label), sp(charname, GP.char) }
+  if info then
+    head[#head + 1] = sp("  ·  " .. info.guild_label, GP.skill)
+    if info.spec_label then head[#head + 1] = sp("  ·  " .. info.spec_label, GP.skill) end
+  end
+  mud.note(table.unpack(head))
+
+  if not rec then
+    mud.note(sp("  guild not seen yet — it arrives with GMCP char.info when you log in.", GP.warn))
+  elseif not info then
+    mud.note(sp(string.format("  guild '%s' isn't one we know", rec.guild), GP.warn),
+      sp(" — add your primaries with ", muted), sp(pfx() .. "primaries add <skill>", GP.cmd))
+  elseif info.partial then
+    local note = PRIMARY_PARTIAL_NOTE[info.reason] or "incomplete"
+    if info.reason == "unknown_spec" then
+      note = string.format("specialisation '%s' not recognised — showing only the "
+        .. "primaries every one of them shares", rec.guildspec)
+    end
+    local out = { sp("  " .. note, GP.warn) }
+    if info.reason == "fools_choice" then
+      out[#out + 1] = sp(pfx() .. "primaries add <skill>", GP.cmd)
+    else
+      out[#out + 1] = sp("; add the rest with ", muted)
+      out[#out + 1] = sp(pfx() .. "primaries add <skill>", GP.cmd)
+    end
+    mud.note(table.unpack(out))
+    if info.reason == "fools_choice" then
+      local picks = {}
+      for _, c in ipairs(guild_primaries.FOOLS_CHOICES) do
+        if not (set and set[c]) then picks[#picks + 1] = skill_data.abbreviate(c) end
+      end
+      if #picks > 0 then
+        mud.note(sp("  choices: ", muted), sp(table.concat(picks, "  "), GP.skill))
+      end
+    end
+  end
+
+  local list = guild_primaries.sorted(set)
+  if #list == 0 then
+    if rec and info then
+      mud.note(sp("  no primaries left — ", muted), sp(pfx() .. "primaries reset", GP.cmd),
+        sp(" restores the guild's list", muted))
+    end
+    return
+  end
+
+  local snap = storage.get("skills/" .. charname)
+  local levels = (type(snap) == "table" and type(snap.level) == "table") and snap.level or nil
+  local w = 0
+  for _, path in ipairs(list) do w = math.max(w, #path) end
+  local below = 0
+  for _, path in ipairs(list) do
+    local out = { sp("  " .. path .. string.rep(" ", w - #path), GP.skill) }
+    if levels then
+      local lv = levels[path] or 0
+      out[#out + 1] = sp(string.format("  level %4d", lv), lv >= PRIMARY_GUILD_MAX and muted or GP.target)
+      if lv < PRIMARY_GUILD_MAX then below = below + 1 end
+    end
+    if ov.add[path] then out[#out + 1] = sp("  (added)", GP.warn) end
+    mud.note(table.unpack(out))
+  end
+
+  local removed = {}
+  for path in pairs(ov.rm) do removed[#removed + 1] = path end
+  table.sort(removed)
+  if #removed > 0 then
+    mud.note(sp("  removed: ", muted), sp(table.concat(removed, ", "), GP.skill))
+  end
+
+  if levels then
+    if below > 0 then
+      mud.note(sp(string.format("  %d of %d below level %d", below, #list, PRIMARY_GUILD_MAX), GP.afford),
+        sp(" — your guild teaches those cheaper than anyone", muted))
+    else
+      mud.note(sp(string.format("  all %d at level %d or more", #list, PRIMARY_GUILD_MAX), muted))
+    end
+  else
+    mud.note(sp("  levels unknown — ", muted), sp(pfx() .. "skill refresh", GP.cmd))
+  end
+end
+
+local function primaries_edit(charname, verb, query)
+  local path = resolve_skill_arg(charname, query, "primaries")
+  if not path then return end
+  local set, info, _, ov = character_primaries(charname)
+  local in_guild = info and info.set[path] or false
+  if verb == "add" then
+    if set and set[path] then
+      mud.note(sp("primaries: ", GP.label), sp(path, GP.skill), sp(" is already primary"))
+      return
+    end
+    ov.rm[path] = nil
+    if not in_guild then ov.add[path] = true end
+  else
+    if not (set and set[path]) then
+      mud.note(sp("primaries: ", GP.label), sp(path, GP.skill), sp(" isn't primary"))
+      return
+    end
+    ov.add[path] = nil
+    if in_guild then ov.rm[path] = true end
+  end
+  storage.set("primaries/" .. charname, { add = ov.add, rm = ov.rm })
+  mud.note(sp(verb == "add" and "primary added: " or "primary removed: ", GP.added),
+    sp(path, GP.skill))
+end
+
+mud.command("primaries", function(m)
+  local args = ((m and m.args) or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local low = args:lower()
+  if low == "help" or low == "?" then primaries_help() return end
+  local charname = goal_charname()
+  if not charname or charname == "" then
+    mud.note(sp("primaries: no character yet — log in first.", GP.err))
+    return
+  end
+  if args == "" then show_primaries(charname) return end
+  if low == "reset" then
+    storage.set("primaries/" .. charname, { add = {}, rm = {} })
+    mud.note(sp("primaries: ", GP.label), sp("back to your guild's list"))
+    return
+  end
+  local verb, query = args:match("^(%S+)%s+(%S+)$")
+  verb = verb and verb:lower()
+  if verb == "remove" or verb == "del" then verb = "rm" end
+  if verb ~= "add" and verb ~= "rm" then primaries_help() return end
+  primaries_edit(charname, verb, query)
+end, {
+  description = "List your guild's primary skills, or correct the list.",
+  usage = "primaries [add|rm <skill> | reset]",
+})
+
 -- Announce a goal the moment a skills refresh shows it newly met. We mark the
 -- goal `announced` so it only fires once, and clear the flag if it later
 -- falls back below target (e.g. the goal was raised), so re-completion
@@ -2711,7 +2945,7 @@ local function xp_help()
   local function line(cmd, desc)
     mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
   end
-  mud.note(sp("xp — xp earned, TMs (at an optimal teacher's price) and their total per day, "
+  mud.note(sp("xp — xp earned, TMs (at an optimal teacher's price, or the guild's for a primary below 300) and their total per day, "
     .. "with time online, xp/hr and xp spent:", GP.label))
   line(p .. "xp",                    "last week, one row a day")
   line(p .. "xp <window>",           "1d 3d 2w 6m 1y today yesterday all")
@@ -2735,7 +2969,7 @@ local function xp_tm_rows(charname, from, to)
   local dok, drops = pcall(xp_store.load_drops, charname, drop_lo, drop_hi)
   if not dok then return nil end
   local rows = {}
-  for _, tm in ipairs(tm_value.classify(incs, drops)) do
+  for _, tm in ipairs(tm_value.classify(incs, drops, primary_predicate(charname))) do
     if (not from or tm.ts >= from) and (not to or tm.ts < to) then
       rows[#rows + 1] = { hour = xp_daily.hour_start(tm.ts), tm = tm.value }
     end
@@ -3333,5 +3567,6 @@ local cached_name = gmcp.get("char.info.name")
 if type(cached_name) == "string" and cached_name ~= "" then
   hydrate_xp_state(cached_name)
   set_charname(cached_name)
+  remember_guild(cached_name, gmcp.get("char.info.guild"), gmcp.get("char.info.guildspec"))
 end
 refresh_xp_today()

@@ -191,4 +191,46 @@ test("TMs come back oldest first", function()
   eq(tms[2].skill, "b", "second")
 end)
 
+-- ---------------------------------------------------------------------
+-- Primaries
+-- ---------------------------------------------------------------------
+test("a primary TM below 300 is worth the guild price", function()
+  local lo, _, value = tv.level_price(100, 150, true)
+  eq(value, cost.guild_advance_cost(100), "guild price")
+  eq(lo, value, "and that's the floor")
+end)
+
+test("a primary at 300 or more is back to the optimal price", function()
+  local _, _, unknown = tv.level_price(300, 250)
+  local _, _, value = tv.level_price(300, 250, true)
+  eq(value, unknown, "no guild teaching from 300")
+end)
+
+test("a known non-primary never matches a guild-priced drop", function()
+  local lo_unknown = tv.level_price(100, 150)
+  local lo_non, _, value = tv.level_price(100, 150, false)
+  eq(lo_unknown, cost.guild_advance_cost(100), "unknown allows guild")
+  eq(lo_non, value, "non-primary floor is the optimal price")
+  assert(lo_non > lo_unknown, "guild was the cheaper floor")
+end)
+
+test("classify prices TMs by the primary predicate", function()
+  local is_primary = function(skill) return skill == "p" end
+  local tms = tv.classify({ inc(1000, "p", 1, 101, 151, 1), inc(2000, "n", 1, 101, 151, 1) },
+                          {}, is_primary)
+  eq(tms[1].value, cost.guild_advance_cost(100), "primary at guild price")
+  local _, _, optimal = tv.level_price(100, 150)
+  eq(tms[2].value, optimal, "non-primary at optimal price")
+end)
+
+test("classify won't pay a non-primary with a guild-priced drop", function()
+  local i = inc(1000, "n", 1, 101, 151, 1)
+  local drop = { t = 1030, amount = cost.guild_advance_cost(100) }
+  local tms, paid = tv.classify({ i }, { drop })
+  eq(#paid, 1, "unknown primaries: the guild drop pays it")
+  tms, paid = tv.classify({ i }, { drop }, function() return false end)
+  eq(#paid, 0, "known non-primary: it doesn't")
+  eq(#tms, 1, "so it's a TM")
+end)
+
 print(string.format("\n%d tests passed", passed))

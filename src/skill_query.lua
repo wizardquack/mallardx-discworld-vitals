@@ -62,13 +62,15 @@ end
 
 -- ---------------------------------------------------------------------
 -- describe — assemble the full view of one skill.
---   opts = { path=, level=, bonus=, stats=, target= }
+--   opts = { path=, level=, bonus=, stats=, target=, primary= }
 -- `level`/`bonus` are the character's current readings (level defaults to 0,
 -- bonus is optional — projected from M when absent). `target` is the optional
--- number to read both ways.
+-- number to read both ways. `primary` is true when the skill is one of the
+-- character's guild primaries, so costs can use guild advancement below 300.
 --
 -- Returns {
 --   path, level, bonus,                 -- current state (bonus may be nil)
+--   primary,                            -- opts.primary, as a boolean
 --   mult, mult_source,                  -- effective M ("observed"|"stats") or nil
 --   stat_code, stat_mult,               -- the 5-letter code + stat-derived M
 --   contributions = { {letter,stat,count,value}, ... },
@@ -110,6 +112,7 @@ function M.describe(opts)
     path          = path,
     level         = level,
     bonus         = cur_bonus,
+    primary       = opts.primary == true,
     mult          = mult,
     mult_source   = mult_source,
     stat_code     = code,
@@ -144,13 +147,13 @@ function M.describe(opts)
   if bonus_reached and cur_bonus then as_level.extra_bonus = bonus_reached - cur_bonus end
 
   -- What it would cost to actually get there. Only the readings you haven't
-  -- already met are priced — they're the ones worth acting on. Guild
-  -- advancement isn't offered (we have no guild→primary map yet), matching
-  -- the planner's behaviour for the same skill.
+  -- already met are priced — they're the ones worth acting on. A primary
+  -- gets guild advancement below 300, matching the planner's behaviour for
+  -- the same skill.
   local function cost_to(to_level)
     if type(to_level) ~= "number" or to_level <= level then return nil end
     local out = {}
-    for _, sc in ipairs(planner.scenarios_for(false)) do
+    for _, sc in ipairs(planner.scenarios_for(info.primary)) do
       local ct = forecast.cost_to_target(mult, level, to_level, sc.methods)
       if ct and ct.reachable then out[sc.key] = ct.total_xp end
     end

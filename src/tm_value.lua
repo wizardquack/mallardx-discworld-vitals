@@ -35,9 +35,13 @@
 -- Price: what the level costs from an optimal teacher — a specialist with
 -- an unlimited teaching bonus, the same "optimal teacher" the /skill
 -- planner prices goals with. That's the cheapest a player can buy any level
--- for, at any level. A guild advance can be cheaper still for a primary
--- skill below level 300, but we don't know which skills are a character's
--- primaries, so no TM is priced at guild rates.
+-- for, at any level — except a primary skill below level 300, which the
+-- guild sells cheaper still: a TM there is worth the guild price, since
+-- that's what the level would otherwise have cost.
+--
+-- Primaries come from the caller (src/guild_primaries.lua via main.lua) as
+-- a predicate. Without one we can't tell, so every skill below 300 may match
+-- a guild-priced drop and every TM is worth the optimal-teacher price.
 --
 -- Pure Lua apart from require("cost").
 
@@ -72,24 +76,29 @@ end
 --   lo     the cheapest it could have been bought for (guild below 300, or
 --          an optimal teacher)
 --   hi     self-teaching it
---   value  an optimal teacher's price — what a TM is worth
-function M.level_price(level, bonus)
+--   value  what a TM is worth: the guild price for a primary below 300,
+--          otherwise an optimal teacher's price
+-- `primary` is true / false when known, nil when it isn't (guild counts
+-- toward lo, value stays the optimal price).
+function M.level_price(level, bonus, primary)
   bonus = math.max(bonus, 0)
   local cetb = cost.capped_teaching_bonus(bonus, OPTIMAL_ETB, true)
   local optimal = cost.teach_cost_per_level(level, bonus, cetb)
   local self_c = cost.self_teach_cost_per_level(level, bonus)
-  local lo = optimal
-  if level < cost.GUILD_TEACH_MAX_LEVEL then
-    lo = math.min(lo, cost.guild_advance_cost(level))
+  local lo, value = optimal, optimal
+  if level < cost.GUILD_TEACH_MAX_LEVEL and primary ~= false then
+    local guild = cost.guild_advance_cost(level)
+    lo = math.min(lo, guild)
+    if primary then value = guild end
   end
-  return lo, math.max(self_c, optimal), optimal
+  return lo, math.max(self_c, optimal), value
 end
 
 -- Price bounds of a whole recorded increase ({ levels, to_level, to_bonus,
 -- bonus_delta }). Bonus at the levels in between isn't recorded; it's
 -- interpolated between the before and after figures, which is close enough
--- for a range with PRICE_SLACK either side.
-function M.increase_price(inc)
+-- for a range with PRICE_SLACK either side. `primary` as for level_price.
+function M.increase_price(inc, primary)
   local n = tonumber(inc.levels) or 1
   local to_level = tonumber(inc.to_level)
   local to_bonus = tonumber(inc.to_bonus)
@@ -98,7 +107,7 @@ function M.increase_price(inc)
   local lo, hi, value = 0, 0, 0
   for i = 0, n - 1 do
     local b = from_bonus + (to_bonus - from_bonus) * i / n
-    local l, h, v = M.level_price(from_level + i, b)
+    local l, h, v = M.level_price(from_level + i, b, primary)
     lo, hi, value = lo + l, hi + h, value + v
   end
   return lo, hi, value
@@ -123,13 +132,19 @@ end
 --              exact rows from history_store (any order); language skills
 --              are ignored, and come back in neither list
 --   drops      { { t, amount }, ... } xp drops for the same character
+--   primary    optional function(skill) → true | false | nil, whether the
+--              skill is one of the character's primaries (nil = unknown)
 --
 -- Returns tms, paid:
 --   tms   { { ts, skill, level, value }, ... } oldest first, `level` the
 --         level gained (to_level)
 --   paid  { { inc, drop }, ... } in no particular order — the increases a
 --         drop was matched to (useful for testing and diagnostics)
-function M.classify(increases, drops)
+function M.classify(increases, drops, primary)
+  local function prim(skill)
+    if primary then return primary(skill) end
+    return nil
+  end
   local priced = {}
   for _, inc in ipairs(increases) do
     if not M.is_language(inc) then priced[#priced + 1] = inc end
@@ -138,7 +153,7 @@ function M.classify(increases, drops)
 
   local pairs_ = {}
   for i, inc in ipairs(increases) do
-    local lo, hi = M.increase_price(inc)
+    local lo, hi = M.increase_price(inc, prim(inc.skill))
     lo, hi = lo * (1 - M.PRICE_SLACK), hi * (1 + M.PRICE_SLACK)
     for j, d in ipairs(drops) do
       local dt = d.t - tonumber(inc.ts)
@@ -165,7 +180,7 @@ function M.classify(increases, drops)
   local tms = {}
   for i, inc in ipairs(increases) do
     if tonumber(inc.levels) == 1 and not inc_paid[i] then
-      local _, _, value = M.increase_price(inc)
+      local _, _, value = M.increase_price(inc, prim(inc.skill))
       tms[#tms + 1] = { ts = tonumber(inc.ts), skill = inc.skill,
                         level = tonumber(inc.to_level), value = value }
     end
