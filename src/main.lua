@@ -1619,22 +1619,28 @@ local function goal_rm(charname, rest)
 end
 
 local function goal_help()
-  local p = pfx()
-  local function line(cmd, desc)
-    mud.note(sp(string.format("  %-40s", cmd), GP.cmd), sp(desc))
-  end
-  mud.note(sp("goal — manage skill goals (a target level or bonus per skill):", GP.label))
-  line(p .. "goal add <skill> <level|bonus> <value>",  "add or update a goal")
-  line(p .. "goal rm <skill>",                         "remove a goal")
-  line(p .. "goal clear",                              "remove all goals")
-  line(p .. "goal list   (or " .. p .. "goals)",       "show progress + XP cost")
-  line(p .. "goals +2i -1d",                           "...as if your stats were moved (c/d/i/s/w)")
-  line(p .. "goals refresh",                           "re-fetch skills + stats from the MUD")
-  line(p .. "goal help",                               "show this help")
-  mud.note(sp("  skills accept abbreviations: "), sp("ma.sp.of", GP.skill),
-    sp(" → "), sp("magic.spells.offensive", GP.skill))
-  mud.note(sp("  examples:  "), sp(p .. "goal add fi.me.sw bonus 550", GP.cmd),
-    sp("   ·   "), sp(p .. "goal add ma.sp.of level 200", GP.cmd))
+  require("help").render({
+    cmd = "goal", aliases = { "goals" },
+    summary = "manage skill goals (a target level or bonus per skill)",
+    rows = {
+      { "goal add <skill> <level|bonus> <value>", "add or update a goal" },
+      { "goal rm <skill>",                        "remove a goal" },
+      { "goal clear",                             "remove all goals" },
+      { "goals",                                  "show progress + XP cost (also " .. pfx() .. "goal list)" },
+      { "goals +2i -1d",                          "...as if your stats were moved (c/d/i/s/w)" },
+      { "goals refresh",                          "re-fetch skills + stats from the MUD" },
+      { "goal help",                              "show this help" },
+    },
+    notes = {
+      { "skills accept abbreviations: ", { "ma.sp.of" }, " → ", { "magic.spells.offensive" } },
+    },
+    examples = {
+      { "goal add fi.me.sw bonus 550", run = false },
+      { "goal add ma.sp.of level 200", run = false },
+      "goals +2i",
+    },
+    see_also = { "skill", "primaries" },
+  })
 end
 
 -- A two-tone [████░░░░] bar at the given fraction: returns the filled and
@@ -1974,21 +1980,21 @@ local function show_goals(charname, mods)
 end
 
 mud.command("goal", function(m)
+  local args = (m and m.args) or ""
+  local verb, rest = args:match("^(%S*)%s*(.*)$")
+  verb = (verb or ""):lower()
+  if verb == "help" or verb == "?" then goal_help() return end
   local charname = goal_charname()
   if not charname or charname == "" then
     mud.note(sp("goal: no character yet — log in first.", GP.err))
     return
   end
-  local args = (m and m.args) or ""
-  local verb, rest = args:match("^(%S*)%s*(.*)$")
-  verb = (verb or ""):lower()
   if verb == "add" then goal_add(charname, rest)
   elseif verb == "refresh" then refresh_progress()
   elseif verb == "rm" or verb == "remove" or verb == "del" then goal_rm(charname, rest)
   elseif verb == "clear" then
     save_goals(charname, {})
     mud.note(sp("goals: cleared.", GP.warn))
-  elseif verb == "help" or verb == "?" then goal_help()
   elseif verb == "" or verb == "list" then
     local mods, extra = mods_ui.take("goal", rest)
     if not extra then return end
@@ -2133,18 +2139,21 @@ local function print_history_rows(rows, opts)
 end
 
 local function history_help()
-  local p = pfx()
-  local function line(cmd, desc)
-    mud.note(sp(string.format("  %-34s", cmd), GP.cmd), sp(desc))
-  end
-  mud.note(sp("skill-history (or /sh) — skill increases (TMs and learns) "
-    .. "over a time window:", GP.label))
-  line(p .. "skill-history",                "every skill, last week")
-  line(p .. "skill-history all",            "every skill, all time")
-  line(p .. "skill-history <skill>",        "one skill — or a whole branch, e.g. fi.ra")
-  line(p .. "skill-history <skill> <window>", "windows: 1d 3d 2w 6m 1y today yesterday all")
-  line(p .. "skill-history ... full",       "list every row, not just the first " .. HISTORY_LIST_LIMIT)
-  line(p .. "skill-history backpopulate",   "import past hskills output from this world's logs")
+  require("help").render({
+    cmd = "skill-history", aliases = { "sh" },
+    summary = "skill increases (TMs and learns) over a time window",
+    rows = {
+      { "skill-history",                  "every skill, last week" },
+      { "skill-history all",              "every skill, all time" },
+      { "skill-history <skill>",          "one skill — or a whole branch, e.g. fi.ra" },
+      { "skill-history <skill> <window>", "windows: 1d 3d 2w 6m 1y today yesterday all" },
+      { "skill-history ... full",         "list every row, not just the first " .. HISTORY_LIST_LIMIT },
+      { "skill-history backpopulate",     "import past hskills output from this world's logs" },
+      { "skill-history help",             "show this help" },
+    },
+    examples = { "skill-history fi.ra 2w", "skill-history today" },
+    see_also = { "skill", "xp" },
+  })
 end
 
 -- Forward-declared: the "… N more" span re-enters show_history with `full`,
@@ -2600,23 +2609,24 @@ end)
 -- ---------------------------------------------------------------------
 
 local function skill_help()
-  local p = pfx()
-  local function line(cmd, desc)
-    mud.note(sp(string.format("  %-34s", cmd), GP.cmd), sp(desc))
-  end
-  mud.note(sp("skill — inspect one skill's level, bonus, and stat contributions:", GP.label))
-  line(p .. "skill <skill>",          "show level, bonus, and stat contributions")
-  line(p .. "skill <skill> <number>", "also read the number as a target bonus AND level")
-  line(p .. "skill <skill> +2i -1d",  "as if your stats were moved (c/d/i/s/w)")
-  line(p .. "skill refresh",          "re-fetch skills + stats from the MUD")
-  line(p .. "skill help",             "show this help")
-  mud.note(sp("  skills accept abbreviations: "), sp("ma.sp.of", GP.skill),
-    sp(" → "), sp("magic.spells.offensive", GP.skill))
-  mud.note(sp("  examples:  "), sp(p .. "skill fi.me.sw", GP.cmd),
-    sp("   ·   "), sp(p .. "skill ma.sp.of 550", GP.cmd),
-    sp("   ·   "), sp(p .. "skill ma.sp.of 550 +2i+3c", GP.cmd))
-  mud.note(sp("  modifiers move your base stats for this one command: "),
-    sp("+2i", GP.cmd), sp(" = +2 Int, "), sp("-1d", GP.cmd), sp(" = -1 Dex; they stack."))
+  require("help").render({
+    cmd = "skill", aliases = { "sk" },
+    summary = "inspect one skill's level, bonus, and stat contributions",
+    rows = {
+      { "skill <skill>",          "show level, bonus, and stat contributions" },
+      { "skill <skill> <number>", "also read the number as a target bonus AND level" },
+      { "skill <skill> +2i -1d",  "as if your stats were moved (c/d/i/s/w)" },
+      { "skill refresh",          "re-fetch skills + stats from the MUD" },
+      { "skill help",             "show this help" },
+    },
+    notes = {
+      { "skills accept abbreviations: ", { "ma.sp.of" }, " → ", { "magic.spells.offensive" } },
+      { "modifiers move your base stats for this one command: ", { "+2i", "arg" },
+        " = +2 Int, ", { "-1d", "arg" }, " = -1 Dex; they stack" },
+    },
+    examples = { "skill fi.me.sw", "skill ma.sp.of 550", "skill ma.sp.of 550 +2i+3c" },
+    see_also = { "goals", "skill-history" },
+  })
 end
 
 local function show_skill(charname, query, target, mods)
@@ -2802,18 +2812,21 @@ end, {
 -- ---------------------------------------------------------------------
 
 local function primaries_help()
-  local p = pfx()
-  local function line(cmd, desc)
-    mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
-  end
-  mud.note(sp("primaries — your guild's primary skills (guild-taught to level 300):", GP.label))
-  line(p .. "primaries",              "list them with your current levels")
-  line(p .. "primaries add <skill>",  "count a skill as primary")
-  line(p .. "primaries rm <skill>",   "stop counting a skill as primary")
-  line(p .. "primaries reset",        "drop your adds/removes, back to the guild's list")
-  line(p .. "primaries help",         "show this help")
-  mud.note(sp("  used by "), sp(p .. "goals", GP.cmd), sp(", "), sp(p .. "skill", GP.cmd),
-    sp(" (guild prices below 300) and the TM value in "), sp(p .. "xp", GP.cmd))
+  require("help").render({
+    cmd = "primaries",
+    summary = "your guild's primary skills (guild-taught to level 300)",
+    rows = {
+      { "primaries",               "list them with your current levels" },
+      { "primaries add <skill>",   "count a skill as primary" },
+      { "primaries rm <skill>",    "stop counting a skill as primary" },
+      { "primaries reset",         "drop your adds/removes, back to the guild's list" },
+      { "primaries help",          "show this help" },
+    },
+    notes = {
+      { "used by ", { "goals", "cmd" }, ", ", { "skill", "cmd" },
+        " (guild prices below 300) and the TM value in ", { "xp", "cmd" } },
+    },
+  })
 end
 
 -- Guilds stop teaching primaries here.
@@ -3067,20 +3080,26 @@ end
 local xp_backfill_start
 
 local function xp_help()
-  local p = pfx()
-  local function line(cmd, desc)
-    mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
-  end
-  mud.note(sp("xp — xp earned, TMs (at an optimal teacher's price, or the guild's for a primary below 300) and their total per day, "
-    .. "with time online, xp/hr and xp spent:", GP.label))
-  line(p .. "xp",                    "last week, one row a day")
-  line(p .. "xp <window>",           "1d 3d 2w 6m 1y today yesterday all")
-  line(p .. "xp <character>",        "another character's history (any window)")
-  line(p .. "xp backpopulate",       "import past sessions from this world's logs")
-  line(p .. "xp say [period] [total]", "say your xp in game: hour (default), session or today")
-  line("",                           "add total to include the value of TMs")
-  line(p .. "xp gsay [period] [total]", "the same, on the group channel")
-  line(p .. "xp-reset",              "clear the panel's xp/hr chart")
+  require("help").render({
+    cmd = "xp",
+    summary = "xp earned, TMs and their total per day, with time online, xp/hr and xp spent",
+    rows = {
+      { "xp",                       "last week, one row a day" },
+      { "xp <window>",              "1d 3d 2w 6m 1y today yesterday all" },
+      { "xp <character>",           "another character's history (any window)" },
+      { "xp backpopulate",          "import past sessions from this world's logs" },
+      { "xp say [period] [total]",  "say your xp in game: hour (default), session or today" },
+      { "",                         "add total to include the value of TMs" },
+      { "xp gsay [period] [total]", "the same, on the group channel" },
+      { "xp-reset",                 "clear the panel's xp/hr chart" },
+      { "xp help",                  "show this help" },
+    },
+    notes = {
+      "TMs are priced at an optimal teacher's rate, or the guild's for a primary below 300",
+    },
+    examples = { "xp today", "xp 2w", { "xp say session", run = false } },
+    see_also = { "char", "skill-history", "primaries" },
+  })
 end
 
 -- The window's TMs as { hour, tm } rows for xp_daily.report. Increases
@@ -3761,21 +3780,26 @@ local show_char               -- forward: rows link back into it
 local show_char_backpopulate  -- forward: the age-unknown hint links to it
 
 local function char_help()
-  local p = pfx()
-  local function line(cmd, desc)
-    mud.note(sp(string.format("  %-28s", cmd), GP.cmd), sp(desc))
-  end
-  mud.note(sp("char — guild level, lifetime xp by skill tree, level spread, age and xp/hr:",
-    GP.label))
-  line(p .. "char",                  "your current character")
-  line(p .. "char <tree>",           "one tree or branch broken down: magic, ma.sp, fi.me")
-  line(p .. "char <character>",      "an alt (add a tree to drill in)")
-  line(p .. "char refresh",          "re-fetch skills + stats from the MUD")
-  line(p .. "char backpopulate",     "find each character's age in this world's logs")
-  mud.note(sp("  lifetime xp prices every skill along the cheapest path: your guild below "
-    .. "300 for a primary, then an optimal teacher.", { fg = "light black" }))
-  mud.note(sp("  age comes from typing ", { fg = "light black" }), sp("score", GP.cmd),
-    sp(" in game; it's carried forward by your time online.", { fg = "light black" }))
+  require("help").render({
+    cmd = "char",
+    summary = "guild level, lifetime xp by skill tree, level spread, age and xp/hr",
+    rows = {
+      { "char",               "your current character" },
+      { "char <tree>",        "one tree or branch broken down: magic, ma.sp, fi.me" },
+      { "char <character>",   "an alt (add a tree to drill in)" },
+      { "char refresh",       "re-fetch skills + stats from the MUD" },
+      { "char backpopulate",  "find each character's age in this world's logs" },
+      { "char help",          "show this help" },
+    },
+    notes = {
+      "lifetime xp prices every skill along the cheapest path: your guild below "
+        .. "300 for a primary, then an optimal teacher",
+      { "age comes from typing ", { "score", "game" },
+        " in game; it's carried forward by your time online" },
+    },
+    examples = { "char", "char magic", "char ma.sp" },
+    see_also = { "xp", "primaries" },
+  })
 end
 
 -- The guild level line: now, plus how far it's come in 30 days, a year and
