@@ -30,6 +30,7 @@
 local bonus      = require("bonus")
 local cost       = require("cost")
 local skill_data = require("skill_data")
+local stat_mods  = require("stat_mods")
 
 local M = {}
 
@@ -44,16 +45,37 @@ local DEFAULT_MAX_LEVEL = 5000
 -- stat table is the fallback for zero-level skills and stat what-ifs.
 --   opts = { level=, bonus=, path=, stats= }
 -- Returns (mult, source) where source is "observed" or "stats", or nil.
+--
+-- opts.mods (from stat_mods.parse, e.g. { i = 2 }) re-reads M as if the
+-- stats were moved by that much: the exact, level-independent shift is added
+-- to an observed M, and the stat-table M is computed from the moved stats.
+-- A skill with no stat code (or none of the modified stats) is unaffected.
+-- Returns nil when modifiers apply but `stats` can't support them.
 -- ---------------------------------------------------------------------
 function M.multiplicator(opts)
   if type(opts) ~= "table" then return nil end
+  local mods = opts.mods
+  local code = type(opts.path) == "string" and skill_data.STAT_CODES[opts.path] or nil
+  local affected = mods ~= nil and stat_mods.affects(code, mods)
   if type(opts.bonus) == "number" and type(opts.level) == "number"
      and opts.level >= 1 then
     local m = bonus.derive_multiplicator(opts.level, opts.bonus)
-    if m then return m, "observed" end
+    if m then
+      if affected then
+        local d = stat_mods.mult_delta(code, opts.stats, mods)
+        if not d then return nil end
+        m = stat_mods.shift_mult(m, d)
+      end
+      return m, "observed"
+    end
   end
   if type(opts.path) == "string" and type(opts.stats) == "table" then
-    local m = skill_data.multiplicator_for(opts.path, opts.stats)
+    local stats = opts.stats
+    if affected then
+      stats = stat_mods.apply_stats(stats, mods)
+      if not stats then return nil end
+    end
+    local m = skill_data.multiplicator_for(opts.path, stats)
     if m then return m, "stats" end
   end
   return nil

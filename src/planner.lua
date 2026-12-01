@@ -165,8 +165,10 @@ function M.plan_goal(goal, opts)
   local from_bonus = bonuses[path] or 0
   local is_primary = (opts.primaries and opts.primaries[path]) or false
 
+  local mods = opts.mods
   local mult, mult_source = forecast.multiplicator({
-    level = from_level, bonus = from_bonus, path = path, stats = opts.stats })
+    level = from_level, bonus = from_bonus, path = path, stats = opts.stats,
+    mods = mods })
 
   local row = {
     skill = path, goal_type = goal.type,
@@ -174,6 +176,16 @@ function M.plan_goal(goal, opts)
     is_primary = is_primary,
   }
   if not mult then row.error = "no_mult"; return row end
+
+  -- Under stat modifiers the current bonus is re-read from the shifted M
+  -- (the observed reading is kept as base_from_bonus for the delta display).
+  if mods then
+    row.base_from_bonus = from_bonus
+    if from_level >= 1 then
+      from_bonus = bonus.bonus_for_level(from_level, mult)
+      row.from_bonus = from_bonus
+    end
+  end
 
   local target_level = forecast.resolve_target_level(mult, goal)
   if not target_level then row.error = "bad_goal"; return row end
@@ -190,7 +202,10 @@ function M.plan_goal(goal, opts)
   -- early-return so an already-met goal still reports 100%.
   if type(goal.start_level) == "number" then
     local start_level = goal.start_level
-    local start_bonus = goal.start_bonus or bonus.bonus_for_level(start_level, mult)
+    -- Under modifiers the recorded (unstatted) start bonus would mix with the
+    -- shifted current one, so re-read the baseline from the shifted M too.
+    local start_bonus = (not mods and goal.start_bonus)
+      or bonus.bonus_for_level(start_level, mult)
     local optimal_methods = M.scenarios_for(is_primary)[1].methods
     row.progress = progress_from_baseline(mult, start_level, start_bonus,
       from_level, target_level, optimal_methods)
@@ -235,7 +250,8 @@ end
 -- plan — run plan_goal over a list of goals and total the cheapest (optimal)
 -- and self-teach costs across the reachable, not-yet-met ones.
 --   opts = { goals = { {skill, type, value}, ... }, skills = snapshot,
---            stats = stats table, primaries = set, current_xp = N }
+--            stats = stats table, primaries = set, current_xp = N,
+--            mods = stat modifiers (stat_mods.parse) or nil }
 -- Returns { goals = {rows}, total_optimal, total_self, done_count }.
 -- ---------------------------------------------------------------------
 function M.plan(opts)

@@ -13,6 +13,13 @@ feed it — add an optional number (e.g. /skill ma.sp.of 550) to see what
 level a target bonus needs and what bonus a target level gives, with a
 one-click "add goal" for either.
 
+Both /skill and /goals take stat modifiers for planning around buffs you
+don't have on right now: /skill ma.sp.of 550 +2i, /goals +3c, or several
+at once (+2i+3c, +2i -1d). c/d/i/s/w move Con/Dex/Int/Str/Wis from the
+base stats /stats-refresh last saw, and everything is recomputed as if
+you had them: bonuses, levels needed and XP costs, each shown with its
+change from the unmodified figure. Modifiers only apply to that command.
+
 Goal and target costs know your guild's primary skills, which your guild
 teaches up to level 300 more cheaply than any player can: below 300 a
 primary is priced at the guild rate, and /skill marks it "primary". The

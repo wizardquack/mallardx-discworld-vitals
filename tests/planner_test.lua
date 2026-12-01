@@ -218,4 +218,43 @@ test("plan totals cheapest and self across goals", function()
   assert(res.total_optimal <= res.total_self, "optimal cheaper overall")
 end)
 
+-- ---------------------------------------------------------------------
+-- Stat modifiers — goals re-planned under hypothetical stats.
+-- ---------------------------------------------------------------------
+test("plan_goal with mods: higher current bonus, cheaper climb", function()
+  local skills = { level = { ["magic.spells.offensive"] = 150 },
+                   bonus = { ["magic.spells.offensive"] = 230 } }
+  local goal = { skill = "magic.spells.offensive", type = "bonus", value = 400,
+                 start_level = 100, start_bonus = 180 }
+  local plain = planner.plan_goal(goal, { skills = skills, stats = STATS })
+  local buffed = planner.plan_goal(goal, { skills = skills, stats = STATS,
+    mods = { i = 2 } })
+  eq(buffed.base_from_bonus, 230, "observed kept as base")
+  assert(buffed.from_bonus > 230, "current bonus re-read higher")
+  assert(buffed.target_level < plain.target_level, "fewer levels to the bonus")
+  assert(buffed.cheapest_xp < plain.cheapest_xp, "cheaper")
+  eq(buffed.progress.start_bonus, bonus.bonus_for_level(100, buffed.mult),
+    "baseline re-read under the same M")
+end)
+
+test("plan_goal with mods: unaffected skill plans identically", function()
+  local skills = { level = { ["fighting.melee.sword"] = 200 },
+                   bonus = { ["fighting.melee.sword"] = 240 } }
+  local goal = { skill = "fighting.melee.sword", type = "level", value = 250 }
+  local plain = planner.plan_goal(goal, { skills = skills, stats = STATS })
+  local modded = planner.plan_goal(goal, { skills = skills, stats = STATS,
+    mods = { i = 2 } })
+  eq(modded.from_bonus, plain.from_bonus, "same bonus")
+  eq(modded.cheapest_xp, plain.cheapest_xp, "same cost")
+end)
+
+test("plan_goal with mods: a bonus goal can become done", function()
+  local skills = { level = { ["magic.spells.offensive"] = 150 },
+                   bonus = { ["magic.spells.offensive"] = 230 } }
+  local goal = { skill = "magic.spells.offensive", type = "bonus", value = 232 }
+  eq(planner.plan_goal(goal, { skills = skills, stats = STATS }).done, nil, "not yet")
+  eq(planner.plan_goal(goal, { skills = skills, stats = STATS,
+    mods = { i = 3 } }).done, true, "met with the buff")
+end)
+
 print(string.format("\n%d planner tests passed.", passed))

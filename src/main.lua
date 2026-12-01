@@ -26,6 +26,7 @@ local tm_value      = require("tm_value")
 local xp_say        = require("xp_say")
 local guild_primaries = require("guild_primaries")
 local char_sheet    = require("char_sheet")
+local stat_mods     = require("stat_mods")
 
 local panel = mud.panel("vitals")
 
@@ -989,8 +990,9 @@ local skills_sm = skills_parser.make({
     storage.set("skills/" .. charname, snapshot)
     storage.set("skills/_last_active", charname)
     events.emit("net.mallard.discworld.skills.updated", {
-      charname = charname,
-      snapshot = snapshot,
+      charname   = charname,
+      snapshot   = snapshot,
+      stat_codes = skill_data.STAT_CODES,
     })
     local prefix = string.format("skills-refresh: finished refreshing %d skills for %s",
       snapshot.skill_count, charname)
@@ -1105,6 +1107,11 @@ end, {
 -- can fire this event with an optional `charname`; we reply by re-emitting
 -- `skills.updated` with the cached snapshot, marked `replay = true` so
 -- consumers can distinguish on-demand replies from live updates.
+--
+-- Every skills.updated payload also carries `stat_codes` (skill path → the
+-- 5-letter stat code from src/skill_data.lua) so peers can re-read bonuses
+-- under hypothetical stat modifiers (discworld-magic's `/spell +2i`) without
+-- shipping their own copy of the table.
 events.on("net.mallard.discworld.skills.request", function(d)
   d = (type(d) == "table") and d or {}
   local charname = d.charname
@@ -1114,9 +1121,10 @@ events.on("net.mallard.discworld.skills.request", function(d)
   local snapshot = storage.get("skills/" .. charname)
   if not snapshot then return end
   events.emit("net.mallard.discworld.skills.updated", {
-    charname = charname,
-    snapshot = snapshot,
-    replay   = true,
+    charname   = charname,
+    snapshot   = snapshot,
+    stat_codes = skill_data.STAT_CODES,
+    replay     = true,
   })
 end)
 
@@ -1496,6 +1504,57 @@ end
 -- the current skill reading on re-add (the target — and thus what "progress"
 -- means — has changed) and print the same confirmation note. A nil baseline
 -- (no snapshot yet) is backfilled later.
+-- ---------------------------------------------------------------------
+-- Stat modifiers ("+2i", "-1d", "+3c") for /skill and /goals — recompute as
+-- if the character's base stats were moved by that much (src/stat_mods.lua).
+-- Modifiers apply to the one command; nothing is persisted. The helpers
+-- hang off one table because main.lua is at Lua's 200-locals limit.
+-- ---------------------------------------------------------------------
+local mods_ui = {}
+
+-- Split modifier tokens out of `args`. Returns (mods, rest) — mods nil when
+-- none were given — or nothing after printing the parse error.
+function mods_ui.take(label, args)
+  local mods, rest, err = stat_mods.parse(args)
+  if err then
+    mud.note(sp(label .. ": " .. err .. ".", GP.err))
+    return
+  end
+  return mods, rest
+end
+
+-- Modifiers need the base stats they move. Returns the stats table, or nil
+-- after explaining what's missing (no snapshot / a stat would drop to 0).
+function mods_ui.stats_for(label, charname, mods)
+  local stats = char_stats(charname)
+  if not stats then
+    mud.note(sp(label .. ": stat modifiers need your stats — run ", GP.err),
+      sp(pfx() .. "stats-refresh", GP.cmd), sp(" first.", GP.err))
+    return nil
+  end
+  local moved, err = stat_mods.apply_stats(stats, mods)
+  if not moved then
+    mud.note(sp(label .. ": " .. err .. ".", GP.err))
+    return nil
+  end
+  return stats
+end
+
+-- The "assuming …" banner both commands print under their header.
+function mods_ui.banner(mods, stats, suffix)
+  local out = {
+    sp("  assuming ", { fg = "light black" }),
+    sp(stat_mods.describe(mods, stats), GP.warn),
+  }
+  if suffix then out[#out + 1] = sp(suffix, { fg = "light black" }) end
+  mud.note(table.unpack(out))
+end
+
+-- Signed short XP delta for the modifier comparisons: "-1.2M", "+300k".
+function mods_ui.signed_xp(n)
+  return (n < 0 and "-" or "+") .. format_xp_short(math.abs(n))
+end
+
 local function upsert_goal(charname, path, kind, value)
   local cur_level, cur_bonus = current_skill_state(charname, path)
   local list = load_goals(charname)
@@ -1569,6 +1628,7 @@ local function goal_help()
   line(p .. "goal rm <skill>",                         "remove a goal")
   line(p .. "goal clear",                              "remove all goals")
   line(p .. "goal list   (or " .. p .. "goals)",       "show progress + XP cost")
+  line(p .. "goals +2i -1d",                           "...as if your stats were moved (c/d/i/s/w)")
   line(p .. "goals refresh",                           "re-fetch skills + stats from the MUD")
   line(p .. "goal help",                               "show this help")
   mud.note(sp("  skills accept abbreviations: "), sp("ma.sp.of", GP.skill),
@@ -1747,7 +1807,7 @@ local function print_freshness_line(charname, refresh_cmd)
     sp(" to update", muted))
 end
 
-local function show_goals(charname)
+local function show_goals(charname, mods)
   backfill_goal_baselines(charname)
   local inputs = plan_inputs(charname)
   if #inputs.goals == 0 then
@@ -1761,6 +1821,14 @@ local function show_goals(charname)
       sp(" for accurate costs (showing from level 0 until then).", GP.warn))
   end
 
+  -- Under stat modifiers, plan twice: the unmodified plan is the baseline the
+  -- modified figures are compared against (bonus and cost deltas below).
+  local base_result
+  if mods then
+    if not mods_ui.stats_for("goals", charname, mods) then return end
+    base_result = planner.plan(inputs)
+    inputs.mods = mods
+  end
   local result = planner.plan(inputs)
 
   -- Precompute display cells + per-column widths so every column lines up
@@ -1769,7 +1837,9 @@ local function show_goals(charname)
   -- optimal / self cost cells.
   local rows = {}
   local w_skill, w_metric, w_from, w_to, w_opt, w_self = 0, 0, 0, 0, 0, 0
-  for _, row in ipairs(result.goals) do
+  local w_fromd, w_optd = 0, 0   -- modifier delta columns (0 = not shown)
+  for i, row in ipairs(result.goals) do
+    local base_row = base_result and base_result.goals[i] or nil
     local cell = { row = row, skill = row.skill }
     if row.error == "no_mult" then
       cell.note = "(needs stats — run /goals refresh)"
@@ -1784,9 +1854,19 @@ local function show_goals(charname)
       local is_level = row.goal_type == "level"
       cell.metric = is_level and "level" or "bonus"
       cell.from   = tostring(is_level and row.from_level or row.from_bonus)
+      if not is_level and row.base_from_bonus and row.from_bonus ~= row.base_from_bonus then
+        cell.fromd = " (" .. stat_mods.signed(row.from_bonus - row.base_from_bonus) .. ")"
+        w_fromd = math.max(w_fromd, #cell.fromd)
+      end
       cell.to     = tostring(is_level and row.target_level or row.target_bonus)
       cell.opt    = "~" .. format_xp_short(row.cheapest_xp) .. " xp"
       cell.slf    = "~" .. format_xp_short(row.self_xp) .. " xp"
+      -- Cost change vs the unmodified plan (only when both are priced and differ).
+      local b_opt = base_row and not base_row.error and (base_row.cheapest_xp or 0)
+      if b_opt and type(row.cheapest_xp) == "number" and row.cheapest_xp ~= b_opt then
+        cell.optd = " (" .. mods_ui.signed_xp(row.cheapest_xp - b_opt) .. ")"
+        w_optd = math.max(w_optd, #cell.optd)
+      end
       w_metric = math.max(w_metric, #cell.metric)
       w_from   = math.max(w_from, #cell.from)
       w_to     = math.max(w_to, #cell.to)
@@ -1805,6 +1885,15 @@ local function show_goals(charname)
     sp(" (optimal) / "),
     sp(format_xp_short(result.total_self) .. " xp", GP.selfc),
     sp(" (self)"))
+  if mods then
+    local d_opt  = result.total_optimal - base_result.total_optimal
+    local d_self = result.total_self - base_result.total_self
+    mods_ui.banner(mods, char_stats(charname),
+      (d_opt ~= 0 or d_self ~= 0)
+        and string.format("  ·  %s xp (optimal) / %s xp (self) vs. unmodified",
+          mods_ui.signed_xp(d_opt), mods_ui.signed_xp(d_self))
+        or "  ·  no change to these goals")
+  end
 
   -- Freshness line (clickable refresh) — shared with /skill.
   print_freshness_line(charname, "goals refresh")
@@ -1825,10 +1914,18 @@ local function show_goals(charname)
     if cell.metric then
       add(string.format("%-" .. w_metric .. "s ", cell.metric))
       add(rpad(cell.from, w_from)); add(cell.from)
+      if w_fromd > 0 then
+        local d = cell.fromd or ""
+        add(d, { fg = "light black" }); add(string.rep(" ", w_fromd - #d))
+      end
       add(" → ")
       add(rpad(cell.to, w_to)); add(cell.to, GP.target)
       add("  ")
       add(rpad(cell.opt, w_opt)); add(cell.opt, GP.optimal)
+      if w_optd > 0 then
+        local d = cell.optd or ""
+        add(d, { fg = "light black" }); add(string.rep(" ", w_optd - #d))
+      end
       add("  (self ")
       add(rpad(cell.slf, w_self)); add(cell.slf, GP.selfc); add(")")
       add("  ")
@@ -1892,7 +1989,10 @@ mud.command("goal", function(m)
     save_goals(charname, {})
     mud.note(sp("goals: cleared.", GP.warn))
   elseif verb == "help" or verb == "?" then goal_help()
-  elseif verb == "" or verb == "list" then show_goals(charname)
+  elseif verb == "" or verb == "list" then
+    local mods, extra = mods_ui.take("goal", rest)
+    if not extra then return end
+    show_goals(charname, mods)
   else
     mud.note(sp("goal: unknown subcommand '" .. verb .. "'. Try ", GP.err),
       sp(pfx() .. "goal help", GP.cmd))
@@ -1900,11 +2000,13 @@ mud.command("goal", function(m)
 end, {
   description = "Manage skill goals (a target level or bonus per skill).",
   usage = "goal add <skill> <level|bonus> <value> | goal rm <skill> | " ..
-    "goal clear | goal list | goal refresh",
+    "goal clear | goal list [+2i -1d ...] | goal refresh",
 })
 
 mud.command("goals", function(m)
-  local arg = ((m and m.args) or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+  local mods, rest = mods_ui.take("goals", (m and m.args) or "")
+  if not rest then return end
+  local arg = rest:lower()
   if arg == "help" or arg == "?" then goal_help() return end
   local charname = goal_charname()
   if not charname or charname == "" then
@@ -1912,10 +2014,10 @@ mud.command("goals", function(m)
     return
   end
   if arg == "refresh" then refresh_progress() return end
-  show_goals(charname)
+  show_goals(charname, mods)
 end, {
   description = "Show cheapest XP cost and progress toward your skill goals.",
-  usage = "goals | goals refresh",
+  usage = "goals [+2i -1d ...] | goals refresh",
 })
 
 -- Panel right-click context menu (mallard-native, app >= 0.11.0). The menu
@@ -2505,15 +2607,19 @@ local function skill_help()
   mud.note(sp("skill — inspect one skill's level, bonus, and stat contributions:", GP.label))
   line(p .. "skill <skill>",          "show level, bonus, and stat contributions")
   line(p .. "skill <skill> <number>", "also read the number as a target bonus AND level")
+  line(p .. "skill <skill> +2i -1d",  "as if your stats were moved (c/d/i/s/w)")
   line(p .. "skill refresh",          "re-fetch skills + stats from the MUD")
   line(p .. "skill help",             "show this help")
   mud.note(sp("  skills accept abbreviations: "), sp("ma.sp.of", GP.skill),
     sp(" → "), sp("magic.spells.offensive", GP.skill))
   mud.note(sp("  examples:  "), sp(p .. "skill fi.me.sw", GP.cmd),
-    sp("   ·   "), sp(p .. "skill ma.sp.of 550", GP.cmd))
+    sp("   ·   "), sp(p .. "skill ma.sp.of 550", GP.cmd),
+    sp("   ·   "), sp(p .. "skill ma.sp.of 550 +2i+3c", GP.cmd))
+  mud.note(sp("  modifiers move your base stats for this one command: "),
+    sp("+2i", GP.cmd), sp(" = +2 Int, "), sp("-1d", GP.cmd), sp(" = -1 Dex; they stack."))
 end
 
-local function show_skill(charname, query, target)
+local function show_skill(charname, query, target, mods)
   local path = resolve_skill_arg(charname, query, "skill")
   if not path then return end
 
@@ -2522,11 +2628,12 @@ local function show_skill(charname, query, target)
   local level    = (has_snap and snap.level[path]) or 0
   local bonus_v  = (has_snap and snap.bonus) and snap.bonus[path] or nil
   local stats    = char_stats(charname)
+  if mods and not mods_ui.stats_for("skill", charname, mods) then return end
 
   local prim_set = character_primaries(charname)
   local info = skill_query.describe({
     path = path, level = level, bonus = bonus_v, stats = stats, target = target,
-    primary = guild_primaries.is_primary(prim_set, path) })
+    primary = guild_primaries.is_primary(prim_set, path), mods = mods })
 
   local muted = { fg = "light black" }
 
@@ -2540,14 +2647,22 @@ local function show_skill(charname, query, target)
   }
   if info.primary then head[#head + 1] = sp("  ·  primary", GP.afford) end
   mud.note(table.unpack(head))
+  if mods then
+    mods_ui.banner(mods, stats,
+      (not info.mods_affect) and "  ·  no effect on this skill" or nil)
+  end
 
   -- Current level / bonus, joined by the family's muted "·" separator. (The
   -- multiplicator M still drives the target readings below, but it's an
-  -- internal detail we don't surface.)
+  -- internal detail we don't surface.) Under modifiers the bonus is the
+  -- modified one, with its change from the unstatted reading alongside.
   local cur = { sp("  level ", muted), sp(tostring(info.level), GP.target) }
   if info.bonus ~= nil then
     cur[#cur + 1] = sp("  ·  bonus ", muted)
     cur[#cur + 1] = sp(tostring(info.bonus), GP.target)
+    if info.base_bonus and info.bonus ~= info.base_bonus then
+      cur[#cur + 1] = sp(" (" .. stat_mods.signed(info.bonus - info.base_bonus) .. ")", muted)
+    end
   end
   mud.note(table.unpack(cur))
 
@@ -2558,7 +2673,11 @@ local function show_skill(charname, query, target)
       if i > 1 then out[#out + 1] = sp(" · ", muted) end
       out[#out + 1] = sp(c.stat, GP.skill)
       if c.count > 1 then out[#out + 1] = sp(" ×" .. c.count, muted) end
-      if c.value then out[#out + 1] = sp(" (" .. c.value .. ")", GP.target) end
+      if c.value then
+        out[#out + 1] = sp(" (" .. c.value, GP.target)
+        if c.delta then out[#out + 1] = sp(" " .. stat_mods.signed(c.delta), GP.warn) end
+        out[#out + 1] = sp(")", GP.target)
+      end
     end
     mud.note(table.unpack(out))
   end
@@ -2645,7 +2764,8 @@ local function show_skill(charname, query, target)
 end
 
 mud.command("skill", function(m)
-  local args = ((m and m.args) or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local mods, args = mods_ui.take("skill", (m and m.args) or "")
+  if not args then return end
   local low = args:lower()
   if args == "" or low == "help" or low == "?" then skill_help() return end
   if low == "refresh" then refresh_progress() return end
@@ -2664,10 +2784,10 @@ mud.command("skill", function(m)
       return
     end
   end
-  show_skill(charname, query, target)
+  show_skill(charname, query, target, mods)
 end, {
   description = "Inspect a skill's level, bonus, stat contributions, and targets.",
-  usage = "skill <skill> [<level|bonus>] | skill refresh",
+  usage = "skill <skill> [<level|bonus>] [+2i -1d ...] | skill refresh",
   -- `/sk` shortcut. Ignored by Mallard < 0.15 (unknown opts keys are silently
   -- dropped), so this stays backward-compatible without a minimum_app_version bump.
   aliases = "sk",

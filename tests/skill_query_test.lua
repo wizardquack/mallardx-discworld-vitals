@@ -206,4 +206,58 @@ test("a primary below 300 prices the climb with guild advancement", function()
     "the guild makes it cheaper")
 end)
 
+-- ---------------------------------------------------------------------
+-- Stat modifiers — re-read the skill as if stats were moved.
+-- ---------------------------------------------------------------------
+test("describe with mods raises an affected skill's bonus", function()
+  -- magic.spells.offensive = "WSSII": +2 Int touches two slots.
+  local plain = skill_query.describe({
+    path = "magic.spells.offensive", level = 100, bonus = 180, stats = STATS })
+  local info = skill_query.describe({
+    path = "magic.spells.offensive", level = 100, bonus = 180, stats = STATS,
+    mods = { i = 2 } })
+  eq(info.base_bonus, 180, "observed kept as base")
+  eq(info.mods_affect, true, "affected")
+  local want = math.floor((plain.mult + 2 * math.log(20 / 18) / 9.8)
+    * bonus.raw_level_bonus(100))
+  eq(info.bonus, want, "bonus from shifted M")
+  assert(info.bonus > 180, "buff raises bonus")
+  eq(info.contributions[1].value, 20, "int shown modified")
+  eq(info.contributions[1].delta, 2, "int delta")
+  eq(info.contributions[2].delta, nil, "str untouched")
+end)
+
+test("describe with mods leaves an unaffected skill alone", function()
+  local info = skill_query.describe({
+    path = "fighting.melee.sword", level = 200, bonus = 240, stats = STATS,
+    mods = { i = 2 } })
+  eq(info.mods_affect, false, "DDDSS ignores Int")
+  eq(info.bonus, 240, "bonus unchanged")
+  eq(info.base_bonus, 240, "base")
+end)
+
+test("describe with mods lowers the level needed for a bonus target", function()
+  local plain = skill_query.describe({
+    path = "magic.spells.offensive", level = 100, bonus = 180, stats = STATS,
+    target = 300 })
+  local buffed = skill_query.describe({
+    path = "magic.spells.offensive", level = 100, bonus = 180, stats = STATS,
+    target = 300, mods = { i = 3, w = 2 } })
+  assert(buffed.target.as_bonus.level_needed < plain.target.as_bonus.level_needed,
+    "fewer levels needed when buffed")
+  assert(buffed.target.as_level.bonus_reached > plain.target.as_level.bonus_reached,
+    "more bonus at the same level when buffed")
+end)
+
+test("describe with mods projects a zero-level skill from moved stats", function()
+  local info = skill_query.describe({
+    path = "magic.spells.offensive", level = 0, stats = STATS, target = 50,
+    mods = { i = 2 } })
+  local moved = { constitution = 14, dexterity = 13, intelligence = 20,
+                  strength = 16, wisdom = 17 }
+  local want = skill_data.multiplicator_for("magic.spells.offensive", moved)
+  assert(math.abs(info.mult - want) < 1e-9, "stat-path M from moved stats")
+  eq(info.bonus, 0, "level 0 bonus")
+end)
+
 print(string.format("\n%d skill_query tests passed.", passed))

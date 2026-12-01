@@ -25,6 +25,7 @@ local bonus      = require("bonus")
 local forecast   = require("forecast")
 local planner    = require("planner")
 local skill_data = require("skill_data")
+local stat_mods  = require("stat_mods")
 
 local M = {}
 
@@ -38,9 +39,10 @@ local STAT_ORDER = { "C", "D", "I", "S", "W" }
 -- actually uses. Each entry is { letter, stat, count, value }, where `count`
 -- is how many of the five slots that stat fills (its weight) and `value` is
 -- the character's current stat reading (nil when no stats are available — we
--- still know the slot count from the code alone).
+-- still know the slot count from the code alone). Under stat modifiers,
+-- `value` is the modified reading and `delta` the modifier applied to it.
 -- ---------------------------------------------------------------------
-local function stat_contributions(code, stats)
+local function stat_contributions(code, stats, mods)
   local counts = {}
   for i = 1, #code do
     local letter = code:sub(i, i)
@@ -51,9 +53,13 @@ local function stat_contributions(code, stats)
     local n = counts[letter]
     if n then
       local name = skill_data.STAT_LETTERS[letter]
+      local value = (type(stats) == "table") and stats[name] or nil
+      local delta = mods and mods[letter:lower()] or nil
+      if delta == 0 then delta = nil end
       out[#out + 1] = {
         letter = letter, stat = name, count = n,
-        value = (type(stats) == "table") and stats[name] or nil,
+        value = (value and delta) and (value + delta) or value,
+        delta = delta,
       }
     end
   end
@@ -62,14 +68,20 @@ end
 
 -- ---------------------------------------------------------------------
 -- describe — assemble the full view of one skill.
---   opts = { path=, level=, bonus=, stats=, target=, primary= }
+--   opts = { path=, level=, bonus=, stats=, target=, primary=, mods= }
 -- `level`/`bonus` are the character's current readings (level defaults to 0,
 -- bonus is optional — projected from M when absent). `target` is the optional
 -- number to read both ways. `primary` is true when the skill is one of the
 -- character's guild primaries, so costs can use guild advancement below 300.
 --
+-- `mods` (stat_mods.parse output) re-reads everything as if the stats were
+-- moved by that much: `bonus` becomes the modified bonus, with the unmodified
+-- reading kept as `base_bonus` and `mods_affect` saying whether the modifiers
+-- touch this skill at all. Callers check stats exist before passing mods.
+--
 -- Returns {
 --   path, level, bonus,                 -- current state (bonus may be nil)
+--   base_bonus, mods_affect,            -- present only when mods were given
 --   primary,                            -- opts.primary, as a boolean
 --   mult, mult_source,                  -- effective M ("observed"|"stats") or nil
 --   stat_code, stat_mult,               -- the 5-letter code + stat-derived M
@@ -108,16 +120,35 @@ function M.describe(opts)
   local cur_bonus = obs_bonus
   if not cur_bonus and mult then cur_bonus = bonus.bonus_for_level(level, mult) end
 
+  -- Stat modifiers: shift M by the exact delta (observed or stat-derived
+  -- alike) and re-read the current bonus from it.
+  local mods = opts.mods
+  local base_bonus, mods_affect
+  if mods then
+    base_bonus  = cur_bonus
+    mods_affect = stat_mods.affects(code, mods)
+    if mods_affect and mult then
+      local d = stat_mods.mult_delta(code, stats, mods)
+      mult = d and stat_mods.shift_mult(mult, d) or nil
+      if not mult then mult_source = nil end
+      local moved = stats and stat_mods.apply_stats(stats, mods) or nil
+      stat_mult = moved and skill_data.multiplicator_for(path, moved) or nil
+      cur_bonus = mult and bonus.bonus_for_level(level, mult) or nil
+    end
+  end
+
   local info = {
     path          = path,
     level         = level,
     bonus         = cur_bonus,
+    base_bonus    = base_bonus,
+    mods_affect   = mods_affect,
     primary       = opts.primary == true,
     mult          = mult,
     mult_source   = mult_source,
     stat_code     = code,
     stat_mult     = stat_mult,
-    contributions = code and stat_contributions(code, stats) or nil,
+    contributions = code and stat_contributions(code, stats, mods) or nil,
   }
 
   if type(opts.target) ~= "number" then return info end

@@ -191,4 +191,28 @@ test("next_step reports the marginal cost and bonus gain", function()
   eq(forecast.next_step(M, 300, { { kind = "guild" } }), nil, "nil when ineligible")
 end)
 
+test("multiplicator with mods shifts observed and stat-derived M", function()
+  local stats = { constitution = 14, dexterity = 13, intelligence = 18,
+                  strength = 16, wisdom = 17 }
+  local base = forecast.multiplicator({ level = 100, bonus = 180,
+    path = "magic.spells.offensive", stats = stats })
+  local m, src = forecast.multiplicator({ level = 100, bonus = 180,
+    path = "magic.spells.offensive", stats = stats, mods = { i = 2 } })
+  eq(src, "observed", "still observed")
+  assert(math.abs(m - (base + 2 * math.log(20 / 18) / 9.8)) < 1e-12, "exact shift")
+  -- Zero-level: stat-derived from moved stats.
+  local z = forecast.multiplicator({ level = 0, path = "magic.spells.offensive",
+    stats = stats, mods = { i = 2 } })
+  local zb = forecast.multiplicator({ level = 0, path = "magic.spells.offensive",
+    stats = stats })
+  assert(z > zb, "moved stats raise stat-derived M")
+  -- Mods that need stats we don't have → nil.
+  eq(forecast.multiplicator({ level = 100, bonus = 180,
+    path = "magic.spells.offensive", mods = { i = 2 } }), nil, "no stats")
+  -- Unaffected skill ignores mods even without stats.
+  local sw = forecast.multiplicator({ level = 200, bonus = 240,
+    path = "fighting.melee.sword", mods = { i = 2 } })
+  assert(sw, "unaffected skill resolves")
+end)
+
 print(string.format("\n%d forecast tests passed.", passed))
